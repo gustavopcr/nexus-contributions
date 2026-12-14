@@ -173,3 +173,76 @@ fn a_restricted_command_cannot_read_a_closed_folder() {
     // The person's own processes still read it.
     assert_eq!(std::fs::read_to_string(tree.secret()).expect("read"), "closed words");
 }
+
+/// The plan names the files the service and outside access really use: their own path functions agree.
+#[cfg(unix)]
+#[test]
+fn the_plan_closes_the_service_s_real_token_and_sockets() {
+    let tree = Tree::new("service-paths");
+    let data = tree.root.join("data");
+    let runtime = tree.root.join("runtime");
+    std::fs::create_dir_all(&runtime).expect("runtime");
+    let vars = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| runtime.to_string_lossy().into_owned());
+    let plan = policy::plan(Os::this(), &tree.root, Some(&data), &vars, None, false);
+    let closed =
+        |path: &Path| plan.closed.iter().any(|dir| path.starts_with(dir)) || plan.files.contains(&path.to_path_buf());
+    let id = nexus_desktop_core::settings::APP_IDENTIFIER;
+    for path in [
+        nexus_desktop_core::service::socket(id, &data, Some(runtime.clone())),
+        nexus_desktop_core::service::socket(id, &data, None),
+        data.join("token"),
+    ] {
+        assert!(closed(&path), "{} stays open", path.display());
+    }
+}
+
+/// End to end with bubblewrap: the token and both sockets cannot be reached, the data folder's `run` can.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxed_command_cannot_reach_the_service() {
+    if !can_sandbox() {
+        return;
+    }
+    use std::os::unix::net::UnixListener;
+    let tree = Tree::new("service");
+    let data = tree.root.join("data");
+    let run_dir = data.join("run");
+    let runtime = tree.root.join("runtime");
+    let folder = runtime.join(nexus_desktop_core::settings::APP_IDENTIFIER);
+    std::fs::create_dir_all(&run_dir).expect("run");
+    std::fs::create_dir_all(&folder).expect("runtime folder");
+    std::fs::write(data.join("token"), "service token").expect("token");
+    std::fs::write(run_dir.join("workbench.lock"), "lock").expect("lock");
+    let _service = UnixListener::bind(folder.join("service.sock")).expect("service socket");
+    let _outside = UnixListener::bind(folder.join("sessions.sock")).expect("outside socket");
+    let _fallback = UnixListener::bind(run_dir.join("service.sock")).expect("fallback socket");
+    let _git = UnixListener::bind(run_dir.join("git.sock")).expect("git socket");
+    let vars = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| runtime.to_string_lossy().into_owned());
+    let plan = policy::plan(Os::Linux, &tree.root, Some(&data), &vars, None, false);
+
+    let (read, text) = run(&sandboxed(cat(&data.join("token")), &plan));
+    assert!(!read && text.is_empty(), "the token was read: {text}");
+    let socket = |path: &Path| Spawn {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("test -S '{}'", path.display())],
+        env: Default::default(),
+        cwd: std::env::temp_dir(),
+    };
+    for closed in [
+        folder.join("service.sock"),
+        folder.join("sessions.sock"),
+        run_dir.join("service.sock"),
+    ] {
+        assert!(
+            !run(&sandboxed(socket(&closed), &plan)).0,
+            "{} is reachable",
+            closed.display()
+        );
+    }
+    assert!(
+        run(&sandboxed(socket(&run_dir.join("git.sock")), &plan)).0,
+        "run/git.sock stays reachable"
+    );
+    let (read, text) = run(&sandboxed(cat(&run_dir.join("workbench.lock")), &plan));
+    assert!(read && text == "lock", "the rest of run stays readable");
+}

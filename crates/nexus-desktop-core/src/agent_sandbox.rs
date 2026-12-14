@@ -7,21 +7,27 @@
 //! - Linux: the app's config folder (`~/.config/xyz.nexus.desktop`), where `vault.json` keeps the sign-in. With the
 //!   sign-in in the Secret Service (`NEXUS_DESKTOP_LINUX_KEYRING`), also the session bus socket and the keyring's
 //!   own folder, so the agent cannot ask the Secret Service for it.
+//! - Linux and macOS: the background service that "Keep agents running" starts ([`crate::service`]). Its token
+//!   (`token` in the app's data folder) and its two sockets close: the service's own and the outside-access one.
+//!   They are in the app's folder in the runtime folder (`$XDG_RUNTIME_DIR/xyz.nexus.desktop`), which holds nothing
+//!   else and closes whole, or else in the data folder's `run`.
 //! - Windows: the folder of the sealed vault, where the app keeps the sign-in in place of Credential Manager while the
-//!   switch is on. Any process of the person's can read Credential Manager, a restricted one too.
+//!   switch is on. Any process of the person's can read Credential Manager, a restricted one too. Windows has no
+//!   background service yet.
 //!
-//! On macOS and Windows the app's data folder is also its config folder. It stays open: agents work in its
-//! worktrees, read their plan accounts and model catalogs there, and it holds no sign-in. On macOS the sign-in stays
-//! in the Keychain, where its item's access list makes macOS ask the person before another program reads it; closing
-//! the Keychain would also close Claude Code's own login there.
+//! The rest of the app's data folder stays open: agents work in its worktrees, read their plan accounts and model
+//! catalogs there, and their helpers reach the service's `run/git.sock`. On macOS and Windows it is also the app's
+//! config folder. On macOS the sign-in stays in the Keychain, where its item's access list makes macOS ask the person
+//! before another program reads it; closing the Keychain would also close Claude Code's own login there.
 //!
 //! How each system enforces it:
 //!
 //! - macOS: `sandbox-exec` with a Seatbelt profile ([`seatbelt_profile`]): everything allowed, then the closed folders
-//!   denied, then the open ones allowed again.
+//!   and files denied (a closed file also as a socket to connect to), then the open ones allowed again.
 //! - Linux: bubblewrap ([`bwrap_args`]): the whole file system bound as it is, an empty tmpfs over each closed folder,
-//!   the open ones bound back. Without a working `bwrap` (not installed, or user namespaces off) the agent runs
-//!   unsandboxed, and the app logs it once. Landlock is not used: it only grants access below chosen folders, so
+//!   `/dev/null` over each closed file, the open ones bound back. Only what exists when the agent starts is covered.
+//!   Without a working `bwrap` (not installed, or user namespaces off) the agent runs unsandboxed, and the app logs it
+//!   once. Landlock is not used: it only grants access below chosen folders, so
 //!   closing `~/.nexus` would mean listing every other entry of the home folder, and closing everything the agent
 //!   creates there later.
 //! - Windows: a restricted token (`nexus_process_tree::restricted`), and a deny entry for `NT AUTHORITY\RESTRICTED`
@@ -57,6 +63,22 @@ fn flag_on(value: Option<&str>) -> bool {
 /// The app's config folder's name (`crate::settings::APP_IDENTIFIER`).
 const APP_FOLDER: &str = crate::settings::APP_IDENTIFIER;
 
+/// The background service's token in the app's data folder (nexus-remote's `LocalService`).
+const SERVICE_TOKEN: &str = "token";
+
+/// The sockets of the app's background service ([`crate::service::socket`]) and of outside access
+/// (`nexus_desktop_mcp::outside::socket::path`), in [`runtime_folder`] or in the data folder's `run`.
+const SERVICE_SOCKETS: [&str; 2] = ["service.sock", "sessions.sock"];
+
+/// The app's folder in the person's runtime folder: `$XDG_RUNTIME_DIR/xyz.nexus.desktop` when the variable is an
+/// absolute path. It holds only [`SERVICE_SOCKETS`].
+pub fn runtime_folder(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() || path.has_root())
+        .map(|runtime| runtime.join(APP_FOLDER))
+}
+
 /// The system a plan is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -84,7 +106,7 @@ pub struct Plan {
     pub closed: Vec<PathBuf>,
     /// Folders inside a closed one that stay open, for reading and writing.
     pub open: Vec<PathBuf>,
-    /// Single files closed (Linux: the session bus socket).
+    /// Single files closed: the background service's token and sockets, and on Linux the session bus socket.
     pub files: Vec<PathBuf>,
 }
 
@@ -95,9 +117,16 @@ pub fn left_out(os: Os, agent: nexus_workbench::event::SessionAgent) -> bool {
     os == Os::Mac && agent == nexus_workbench::event::SessionAgent::Codex
 }
 
-/// The plan for `os`. `env` reads this process's environment, `sealed` is the Windows sealed vault's folder, and
-/// `keyring` says whether the Linux sign-in is in the Secret Service.
-pub fn plan(os: Os, home: &Path, env: &dyn Fn(&str) -> Option<String>, sealed: Option<&Path>, keyring: bool) -> Plan {
+/// The plan for `os`. `data` is the app's data folder, `env` reads this process's environment, `sealed` is the Windows
+/// sealed vault's folder, and `keyring` says whether the Linux sign-in is in the Secret Service.
+pub fn plan(
+    os: Os,
+    home: &Path,
+    data: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+    sealed: Option<&Path>,
+    keyring: bool,
+) -> Plan {
     // `/`-rooted counts too, so a plan for another system reads the same on this one (its tests).
     let absolute = |name: &str| {
         env(name)
@@ -122,6 +151,14 @@ pub fn plan(os: Os, home: &Path, env: &dyn Fn(&str) -> Option<String>, sealed: O
         Os::Windows => plan.closed.extend(sealed.map(Path::to_path_buf)),
         Os::Mac => {}
     }
+    if os != Os::Windows {
+        plan.closed.extend(runtime_folder(env));
+        if let Some(data) = data {
+            plan.files.push(data.join(SERVICE_TOKEN));
+            plan.files
+                .extend(SERVICE_SOCKETS.map(|name| data.join("run").join(name)));
+        }
+    }
     plan
 }
 
@@ -132,7 +169,8 @@ fn seatbelt_string(path: &Path) -> String {
 }
 
 /// The Seatbelt profile for `plan`: all allowed, the closed folders and files denied, the open folders allowed again
-/// (a later rule wins).
+/// (a later rule wins). Seatbelt checks a connection to a Unix socket as `network-outbound`, not as a file read, so a
+/// closed file is denied as a socket too.
 pub fn seatbelt_profile(plan: &Plan) -> String {
     let mut profile = String::from("(version 1)\n(allow default)\n");
     let filters: Vec<String> = plan
@@ -148,6 +186,14 @@ pub fn seatbelt_profile(plan: &Plan) -> String {
     if !filters.is_empty() {
         profile.push_str(&format!("(deny file-read* file-write*\n  {})\n", filters.join("\n  ")));
     }
+    if !plan.files.is_empty() {
+        let sockets: Vec<String> = plan
+            .files
+            .iter()
+            .map(|file| format!("(remote unix-socket (path-literal {}))", seatbelt_string(file)))
+            .collect();
+        profile.push_str(&format!("(deny network-outbound\n  {})\n", sockets.join("\n  ")));
+    }
     if !plan.open.is_empty() {
         let open: Vec<String> = plan
             .open
@@ -160,15 +206,17 @@ pub fn seatbelt_profile(plan: &Plan) -> String {
 }
 
 /// bubblewrap's arguments for `plan`, before `--` and the command: the whole file system as it is, an empty tmpfs
-/// over each closed folder, `/dev/null` over each closed file, and each open folder bound back. Only paths that exist
-/// are listed: bubblewrap would make a missing one on the real file system.
+/// over each closed folder, `/dev/null` over each closed file outside them, and each open folder bound back. Only paths
+/// that exist are listed: bubblewrap would make a missing one on the real file system.
 pub fn bwrap_args(plan: &Plan, exists: &dyn Fn(&Path) -> bool) -> Vec<String> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let mut args: Vec<String> = ["--dev-bind", "/", "/", "--die-with-parent"].map(String::from).to_vec();
-    for dir in plan.closed.iter().filter(|dir| exists(dir)) {
+    let closed: Vec<&PathBuf> = plan.closed.iter().filter(|dir| exists(dir)).collect();
+    for dir in &closed {
         args.extend(["--tmpfs".into(), text(dir)]);
     }
-    for file in plan.files.iter().filter(|file| exists(file)) {
+    let hidden = |file: &Path| closed.iter().any(|dir| file.starts_with(dir));
+    for file in plan.files.iter().filter(|file| exists(file) && !hidden(file)) {
         args.extend(["--ro-bind".into(), "/dev/null".into(), text(file)]);
     }
     for dir in plan.open.iter().filter(|dir| exists(dir)) {

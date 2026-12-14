@@ -38,13 +38,18 @@ pub fn sealed_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("nexus-desktop-gpui").join("sealed"))
 }
 
+/// A variable of this process's environment, when set and not empty.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 /// This computer's plan.
 pub fn plan() -> Option<Plan> {
     let home = home()?;
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     Some(policy::plan(
         Os::this(),
         &home,
+        crate::paths::data_dir().as_deref(),
         &env,
         sealed_dir().as_deref(),
         cfg!(target_os = "linux") && nexus_desktop_core::secrets::linux_keyring_on(),
@@ -58,14 +63,18 @@ fn log_once(key: &'static OnceLock<()>, message: impl FnOnce() -> String) {
     }
 }
 
-/// Makes `~/.nexus` and `~/.nexus/pages` when missing, so the sandbox has something to cover (bubblewrap's tmpfs,
-/// the Windows deny entry), a later `nexus auth login` saves into a folder already closed, and the agent's pages
-/// folder is open from its first page on.
+/// Makes `~/.nexus`, `~/.nexus/pages` and, on Unix, the app's runtime folder (0700, as its sockets' servers make it)
+/// when missing. So the sandbox has something to cover (bubblewrap's tmpfs, the Windows deny entry), a later
+/// `nexus auth login` saves into a folder already closed, a socket made later is made in a closed folder, and the
+/// agent's pages folder is open from its first page on.
 fn ensure_folders() {
-    let Some(nexus) = home().map(|home| home.join(".nexus")) else {
-        return;
-    };
-    for dir in [nexus.clone(), nexus.join("pages")] {
+    let nexus = home().map(|home| home.join(".nexus"));
+    let runtime = policy::runtime_folder(&env).filter(|folder| cfg!(unix) && folder.parent().is_some_and(Path::is_dir));
+    let dirs = nexus
+        .iter()
+        .flat_map(|nexus| [nexus.clone(), nexus.join("pages")])
+        .chain(runtime);
+    for dir in dirs {
         if !dir.exists() {
             let _ = nexus_client::config::create_private_dir(&dir);
         }
