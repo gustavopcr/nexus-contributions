@@ -323,7 +323,9 @@ impl Workspace {
         }
         for event in events {
             match event {
-                CodeEvent::Changed | CodeEvent::Streamed => {}
+                // A command answered: a queued row's Send now or take back is over (`queue_actions.rs`).
+                CodeEvent::Changed => self.queue_actions_answered(),
+                CodeEvent::Streamed => {}
                 // The machine took a message: the session's own state follows, and its queue row goes
                 // (`cloud_outgoing.rs`).
                 CodeEvent::Sent(id) => {
@@ -466,12 +468,10 @@ impl Workspace {
                     }
                 }
                 // Another command's failure (approve, stop, rename, the agents' list): a note. A start goes on.
-                // Its note passes: it answers one action, not what the person writes.
+                // Its note passes: it answers one action, not what the person writes. A queued row's Send now or
+                // take back that failed can be pressed again (`queue_actions.rs`).
                 CodeEvent::Failed(error) => {
-                    // A queued chip's Send now or take back that failed can be pressed again.
-                    if let View::Code(view) = &mut self.view {
-                        view.dock.acting.clear();
-                    }
+                    self.queue_actions_answered();
                     self.composer.pass_note(error, cx);
                 }
             }
