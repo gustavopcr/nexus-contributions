@@ -6584,6 +6584,7 @@ dependencies = [
  "nexus-agents",
  "nexus-client",
  "nexus-credentials",
+ "nexus-importers",
  "nexus-link",
  "nexus-local-agents",
  "nexus-process-tree",
