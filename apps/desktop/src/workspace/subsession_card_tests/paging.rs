@@ -23,8 +23,12 @@ fn install(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (tempfi
         Arc::new({
             let pending = pending.clone();
             move |name, args| {
-                assert_eq!(name, snapshot::CALL);
                 let (send, receive) = oneshot::channel();
+                if name == "wb_control_recent" {
+                    let _ = send.send(Ok(Value::Null));
+                    return receive;
+                }
+                assert_eq!(name, snapshot::CALL);
                 pending
                     .lock()
                     .unwrap()
