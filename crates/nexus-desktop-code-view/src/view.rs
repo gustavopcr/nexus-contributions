@@ -154,6 +154,7 @@ pub struct CodeView {
     /// The linked sessions' messages the person turned from how they start (`session_message.rs`): by the message's
     /// event, and `Some(n)` for its batch's child `n`.
     pub messages_turned: HashSet<(i64, Option<usize>)>,
+    pub result_pages: crate::result_pages::Pages,
     /// What the turn still running has cost so far: the working line's "$0.84 so far".
     pub turn_cost: Option<f64>,
     /// How long the session's prompt cache stays warm: the meter's "Cache warm · 4:12 left" (`code_meter.rs`).
@@ -254,6 +255,7 @@ impl CodeView {
             fold_moving: Default::default(),
             thoughts_open: HashSet::new(),
             messages_turned: HashSet::new(),
+            result_pages: Default::default(),
             turn_cost: None,
             cache: Default::default(),
             interrupted: false,

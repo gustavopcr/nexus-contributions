@@ -16,6 +16,9 @@ use serde_json::{Map, Value, json};
 use crate::code_run::{CodeEvent, CodeRunner, NewSession};
 use crate::machines::Machines;
 
+mod result_pages;
+pub use result_pages::ResultReader;
+
 /// How long `Runs::call` waits for a command's answer.
 const CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(25);
 

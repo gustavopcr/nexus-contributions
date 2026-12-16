@@ -23,8 +23,17 @@ pub(super) fn with_entrance<E: IntoElement, A: IntoElement>(
 }
 
 pub(super) fn render(id: impl Into<SharedString>, raw: &str, palette: Palette) -> Stateful<Div> {
+    render_with_copy(id, raw.to_owned().into(), palette, tr("Copy"), None)
+}
+
+pub(super) fn render_with_copy(
+    id: impl Into<SharedString>,
+    raw: SharedString,
+    palette: Palette,
+    label: SharedString,
+    current: Option<nexus_desktop_code_view::result_pages::Current>,
+) -> Stateful<Div> {
     let id = id.into();
-    let raw = SharedString::from(raw.to_owned());
     let copy_id = format!("{id}-copy");
     let text_id = format!("{id}-text");
     let markdown = crate::external_link::message_markdown("markdown", raw.clone());
@@ -34,13 +43,15 @@ pub(super) fn render(id: impl Into<SharedString>, raw: &str, palette: Palette) -
         .min_w_0()
         .gap_1()
         .child(
-            crate::ui::buttons::ghost_button("copy", tr("Copy"), palette)
+            crate::ui::buttons::ghost_button("copy", label, palette)
                 .self_end()
                 .role(Role::Button)
                 .debug_selector(move || copy_id)
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(raw.to_string()));
+                    if current.as_ref().is_none_or(|current| current()) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(raw.to_string()));
+                    }
                 }),
         )
         .child(

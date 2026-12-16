@@ -783,6 +783,15 @@ async fn a_long_last_message_is_cut_at_8_kib() {
     assert!(message.ends_with("seq as turn_end_seq.]"));
     assert!(escape(message).len() <= MAX_MESSAGE);
     assert_eq!(got.text().matches("</nexus-session-result>").count(), 1);
+    let batch = format!("{RESULTS_HEADER}\n{}", result.frame());
+    let framed = nexus_workbench::session_results::session_results(&batch).expect("result batch");
+    let (turn, prefix) = framed[0].page_request().expect("pageable frame");
+    assert_eq!(
+        framed[0].availability,
+        nexus_workbench::session_results::ResultAvailability::Pageable
+    );
+    assert_eq!(i64::from(turn), last_end(&s, &c.id));
+    assert!(message.starts_with(prefix));
 
     let read = |seq, offset| s.workbench.read_session_result(&lead.id, &c.id, seq, offset);
     let expected = format!("Message 1 of this session. Heard: {long}");

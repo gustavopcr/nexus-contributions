@@ -232,7 +232,17 @@ impl Workspace {
         let full = open.then(|| {
             rail(palette)
                 .pt(px(4.))
-                .child(session_message_body::render(id("body"), &result.text, palette))
+                .child(super::session_result_pages::render(
+                    self,
+                    nexus_desktop_code_view::result_pages::Place::Frame {
+                        message: seq,
+                        index: child,
+                    },
+                    id("body"),
+                    result,
+                    palette,
+                    cx,
+                ))
                 .into_any_element()
         });
         v_flex()

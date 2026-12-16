@@ -11,16 +11,44 @@ use crate::TurnPhase;
 use crate::event::{StoredEvent, WbEvent};
 use crate::linked::Halt;
 use crate::orchestra::{ResultPageAccess, tools::READ_SESSION_RESULT};
+use crate::session_results::ResultAvailability;
 use crate::store::ThreadRecord;
 
 /// Raw UTF-8 bytes per page. Even JSON control escapes fit under the tool output cap.
 pub const MAX_RESULT_PAGE_BYTES: usize = 4 * 1024;
 
+/// The original positive sequence of a child's TurnEnd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct ResultTurnEnd(i64);
+
+impl TryFrom<i64> for ResultTurnEnd {
+    type Error = &'static str;
+
+    fn try_from(seq: i64) -> Result<Self, Self::Error> {
+        if seq <= 0 {
+            return Err("Use a positive child turn-end sequence.");
+        }
+        Ok(Self(seq))
+    }
+}
+
+impl From<ResultTurnEnd> for i64 {
+    fn from(seq: ResultTurnEnd) -> Self {
+        seq.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionResultPage {
     pub text: String,
     /// Byte offset for the next page. None at the end of the stored answer.
+    #[serde(deserialize_with = "deserialize_offset")]
     pub next_offset: Option<usize>,
+}
+
+fn deserialize_offset<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
+    serde::Deserialize::deserialize(value)
 }
 
 fn retrieval_marker(access: ResultPageAccess) -> String {
@@ -32,6 +60,24 @@ fn retrieval_marker(access: ResultPageAccess) -> String {
     format!("\n[Cut here: {instruction} with this result's session as session_id and seq as turn_end_seq.]")
 }
 
+/// A legacy cut marker is a hint. Only the reader can prove the matching preview was delivered.
+pub(crate) fn preview_prefix(text: &str) -> Option<&str> {
+    let bounded = |prefix: &str, marker: &str| {
+        let len = prefix.chars().map(super::escaped_len).sum::<usize>() + marker.len();
+        (super::MAX_MESSAGE.saturating_sub(5)..=super::MAX_MESSAGE).contains(&len)
+    };
+    [
+        ResultPageAccess::Unavailable,
+        ResultPageAccess::Granted,
+        ResultPageAccess::AwaitingLaunch,
+    ]
+    .into_iter()
+    .find_map(|access| {
+        let marker = retrieval_marker(access);
+        text.strip_suffix(&marker).filter(|prefix| bounded(prefix, &marker))
+    })
+}
+
 impl Workbench {
     pub(super) fn result_preview(
         &self,
@@ -40,15 +86,16 @@ impl Workbench {
         end: &End,
         status: ResultStatus,
         text: String,
-    ) -> crate::Result<String> {
+    ) -> crate::Result<(String, ResultAvailability)> {
         let Some(generic) = cut_preview(&text, CUT_MARK) else {
-            return Ok(text);
+            return Ok((text, ResultAvailability::Complete));
         };
+        let unavailable = (generic, ResultAvailability::Truncated);
         let Some(parent_id) = parent_id else {
-            return Ok(generic);
+            return Ok(unavailable);
         };
         let Some(parent) = self.reader().thread(parent_id)? else {
-            return Ok(generic);
+            return Ok(unavailable);
         };
         if child.scope != parent.scope
             || !self.in_scope(&parent.scope)
@@ -56,16 +103,17 @@ impl Workbench {
             || Halt::of(&parent).is_some()
             || status != ResultStatus::of(end.status)
         {
-            return Ok(generic);
+            return Ok(unavailable);
+        }
+        // A diagnostic or composed preview cannot identify a page of the original turn.
+        if self.readable_answer(child, parent_id, end)?.as_deref() != Some(text.as_str()) {
+            return Ok(unavailable);
         }
         let access = self.result_page_access(&parent.summary);
-        // A diagnostic or composed preview cannot identify a page of the original turn.
-        if matches!(access, ResultPageAccess::Unavailable)
-            || self.readable_answer(child, parent_id, end)?.as_deref() != Some(text.as_str())
-        {
-            return Ok(generic);
-        }
-        Ok(cut_preview(&text, &retrieval_marker(access)).unwrap_or(generic))
+        Ok((
+            cut_preview(&text, &retrieval_marker(access)).unwrap_or(unavailable.0),
+            ResultAvailability::Pageable,
+        ))
     }
 
     fn readable_answer(&self, child: &ThreadRecord, parent_id: &str, end: &End) -> crate::Result<Option<String>> {

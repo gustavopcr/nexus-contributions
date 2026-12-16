@@ -728,6 +728,27 @@ _version: 2
 "Copy":
   es: "Copiar"
   pt-BR: "Copiar"
+"Copy preview":
+  es: "Copiar vista previa"
+  pt-BR: "Copiar prévia"
+"Result preview":
+  es: "Vista previa del resultado"
+  pt-BR: "Prévia do resultado"
+"Load full result":
+  es: "Cargar el resultado completo"
+  pt-BR: "Carregar resultado completo"
+"Loading full result…":
+  es: "Cargando el resultado completo…"
+  pt-BR: "Carregando resultado completo…"
+"Retry loading full result":
+  es: "Volver a cargar el resultado completo"
+  pt-BR: "Tentar carregar o resultado completo novamente"
+"The full result is unavailable.":
+  es: "El resultado completo no está disponible."
+  pt-BR: "O resultado completo não está disponível."
+"Access to the full result was denied.":
+  es: "Se denegó el acceso al resultado completo."
+  pt-BR: "O acesso ao resultado completo foi negado."
 "The command's answer was lost.":
   es: "Se perdió la respuesta del comando."
   pt-BR: "A resposta do comando foi perdida."

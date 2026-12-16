@@ -17,7 +17,8 @@ mod read;
 pub(crate) mod stalls;
 mod watch_results;
 
-pub use read::{MAX_RESULT_PAGE_BYTES, SessionResultPage};
+pub(crate) use read::preview_prefix;
+pub use read::{MAX_RESULT_PAGE_BYTES, ResultTurnEnd, SessionResultPage};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, MutexGuard, Weak};
@@ -33,6 +34,7 @@ use crate::driver::Say;
 use crate::event::{
     InboxRelation, Sender, SessionAgent, StoredEvent, ThreadStatus, ThreadSummary, TurnStatus, WbEvent,
 };
+use crate::session_results::ResultAvailability;
 use crate::store::ThreadRecord;
 use crate::{Emit, Live, Sending, StartTurn, UpdateActivity, Workbench, short_id};
 
@@ -120,6 +122,8 @@ pub struct SessionResult {
     pub status: ResultStatus,
     /// Its agent's last answer in that turn (or why it failed), cut so it takes at most [`MAX_MESSAGE`] framed.
     pub last_message: String,
+    #[serde(default, skip_serializing_if = "ResultAvailability::is_unknown")]
+    pub availability: ResultAvailability,
     pub cost_usd: f64,
     /// Its worktree's branch. None: no worktree (a start that failed before it was made, a cloud child).
     #[serde(default)]
@@ -178,6 +182,9 @@ impl SessionResult {
         }
         if let Some(tests) = &self.tests {
             attribute("tests", tests);
+        }
+        if let Some(availability) = self.availability.attribute() {
+            attribute("availability", availability);
         }
         if self.report_id().is_some() {
             attributes.push_str(" report=\"true\"");
@@ -638,7 +645,14 @@ pub(super) fn fits_result_message(text: &str) -> bool {
 
 /// `text`, cut with [`CUT_MARK`] so it takes at most [`MAX_MESSAGE`] escaped.
 pub fn cut_message(text: &str) -> String {
-    cut_preview(text, CUT_MARK).unwrap_or_else(|| text.to_owned())
+    unpageable_preview(text).0
+}
+
+pub(super) fn unpageable_preview(text: &str) -> (String, ResultAvailability) {
+    match cut_preview(text, CUT_MARK) {
+        Some(preview) => (preview, ResultAvailability::Truncated),
+        None => (text.to_owned(), ResultAvailability::Complete),
+    }
 }
 
 fn cut_preview(text: &str, marker: &str) -> Option<String> {
@@ -1133,6 +1147,7 @@ impl Workbench {
                         },
                         tests: tests_line(&report.text),
                         last_message: report.text,
+                        availability: ResultAvailability::Complete,
                         cost_usd: summary.cost_usd,
                         branch,
                         base,
@@ -1214,12 +1229,14 @@ impl Workbench {
             None => (status, text),
         };
         let (branch, base, changes) = worktree_fields(summary);
+        let (last_message, availability) = self.result_preview(&view.record, parent_id, end, status, text)?;
         Ok(SessionResult {
             session_id: summary.id.clone(),
             title: summary.title.clone(),
             agent: summary.agent,
             status,
-            last_message: self.result_preview(&view.record, parent_id, end, status, text)?,
+            last_message,
+            availability,
             cost_usd: summary.cost_usd,
             branch,
             base,
@@ -2718,6 +2735,7 @@ mod tests {
             agent: SessionAgent::Codex,
             status: ResultStatus::Completed,
             last_message: message.into(),
+            availability: ResultAvailability::Unknown,
             cost_usd: 0.5,
             branch: None,
             base: None,
