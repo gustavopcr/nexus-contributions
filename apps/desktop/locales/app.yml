@@ -743,6 +743,12 @@ _version: 2
 "Checking access…":
   es: "Comprobando el acceso…"
   pt-BR: "Verificando acesso…"
+"Retry Copy":
+  es: "Volver a intentar copiar"
+  pt-BR: "Tentar copiar novamente"
+"Markdown source":
+  es: "Código fuente Markdown"
+  pt-BR: "Código-fonte Markdown"
 "The full result could not load.":
   es: "No se pudo cargar el resultado completo."
   pt-BR: "Não foi possível carregar o resultado completo."

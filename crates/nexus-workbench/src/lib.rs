@@ -4847,10 +4847,6 @@ impl Workbench {
         if let Err(error) = self.reset_cursors(thread_id) {
             eprintln!("nexus-workbench: {thread_id}: {error}");
         }
-        // A reader can hold the result of a turn this revert removed.
-        if let Err(error) = self.change(thread_id, |_| {}) {
-            eprintln!("nexus-workbench: {thread_id}: {error}");
-        }
         // The folder as the revert left it: the next turn's changes are counted from here, not from the turn before it.
         // Named apart from turn ends (a letter after the number), so it is never listed as a turn of its own.
         if let Some(dir) = self.workdir(&self.record(thread_id)?) {

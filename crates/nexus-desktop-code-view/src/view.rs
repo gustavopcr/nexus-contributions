@@ -405,6 +405,7 @@ impl CodeView {
         for row in self.subsessions.index_blocks(&blocks) {
             self.list.remeasure_items(row..row + 1);
         }
+        self.result_bodies.retain_results(&blocks, &self.subsessions);
         self.blocks = blocks;
         self.starts = starts;
         self.texts = texts;

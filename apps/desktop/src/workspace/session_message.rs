@@ -324,8 +324,16 @@ impl Workspace {
     /// Open or fold message `seq` (list row `ix`), or its batch's child `child`.
     fn toggle_message(&mut self, ix: usize, seq: i64, child: Option<usize>, cx: &mut Context<Self>) {
         if let View::Code(view) = &mut self.view {
-            if !view.messages_turned.remove(&(seq, child)) {
+            let removed = view.messages_turned.remove(&(seq, child));
+            if !removed {
                 view.messages_turned.insert((seq, child));
+            }
+            match child {
+                Some(index) if removed => view
+                    .result_bodies
+                    .close(&nexus_desktop_code_view::result_bodies::Place::Frame { message: seq, index }),
+                None if !removed => view.result_bodies.close_batch(seq),
+                _ => {}
             }
             view.list.remeasure_items(ix..ix + 1);
             cx.notify();

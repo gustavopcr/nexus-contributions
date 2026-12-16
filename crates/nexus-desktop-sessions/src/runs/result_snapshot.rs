@@ -88,7 +88,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn a_local_runner_fetches_the_verified_snapshot_and_refuses_copy_after_child_revert() {
+    async fn a_local_runner_fetches_the_snapshot_and_invalidates_it_after_child_rewind() {
         use nexus_workbench::{
             event::{Sender, SessionAgent, TurnStatus, WbEvent},
             linked::results::{RESULTS_HEADER, ResultStatus, SessionResult, cut_message},
@@ -134,6 +134,33 @@ mod tests {
             }),
         };
         let text = "line & 🙂\n".repeat(1_000);
+        let rewind = append(
+            "child",
+            WbEvent::User {
+                text: "Earlier instruction".into(),
+                images: vec![],
+                inbox_ids: vec![],
+                from: None,
+            },
+        );
+        append(
+            "child",
+            WbEvent::TurnStart {
+                turn_id: "earlier".into(),
+            },
+        );
+        append("child", WbEvent::Read { seq: rewind });
+        append(
+            "child",
+            WbEvent::TurnEnd {
+                turn_id: "earlier".into(),
+                status: TurnStatus::Completed,
+                cost_usd: None,
+                duration_ms: 0,
+                error: None,
+                cursor: None,
+            },
+        );
         append("child", message("parent", "Write a result".into()));
         append("child", WbEvent::TurnStart { turn_id: "turn".into() });
         append(
@@ -175,8 +202,10 @@ mod tests {
         );
         append("parent", WbEvent::Read { seq: row });
 
-        let current = runner.source_guard();
-        let reader = Runs::Here(Rc::new(runner)).result_reader(current).unwrap();
+        let runner = Rc::new(runner);
+        let runs = Runs::Here(runner.clone());
+        let reader = runs.result_reader(runner.source_guard()).unwrap();
+        let revision = runs.result_revision("child", seq.try_into().unwrap());
         let mut request = Request {
             thread_id: "parent".into(),
             child_id: "child".into(),
@@ -189,8 +218,41 @@ mod tests {
         assert_eq!(body.text, text);
         request.expected = Some(body.digest);
         assert_eq!(reader.snapshot(request.clone()).await, Ok(snapshot::Answer::Confirmed));
-        append("child", WbEvent::Revert { turn: 0, files: 0 });
+        runner
+            .git(move |api| async move { api.rewind_message("child", rewind).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!revision());
         assert_eq!(reader.snapshot(request).await, Err(Failure::Unavailable));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_revert_invalidates_only_its_removed_turns_through_the_relay() {
+        use serde_json::json;
+
+        let fake = Fake::new(nexus_workbench::api::PROTOCOL);
+        let machines = machines(&fake);
+        machines.sync(&settings(&[("m1", "me@box")]));
+        until("connected", || machines.connected_as("m1").is_some()).await;
+        let kept = machines.result_revision("m1", "child", 5.try_into().unwrap());
+        let cut = machines.result_revision("m1", "child", 7.try_into().unwrap());
+        let other = machines.result_revision("m2", "child", 7.try_into().unwrap());
+        let ordering = machines.result_revision("m1", "marker", 7.try_into().unwrap());
+        let push = |thread, seq, event| {
+            fake.push(
+                "wb:event",
+                json!({ "threadId": thread, "seq": seq, "at": seq, "event": event }),
+            );
+        };
+        push("child", 8, json!({ "kind": "read", "seq": 7 }));
+        push("marker", 9, json!({ "kind": "revert", "turn": 5, "files": 0 }));
+        until("ordinary append handled", || !ordering()).await;
+        assert!(cut());
+        push("child", 9, json!({ "kind": "revert", "turn": 5, "files": 0 }));
+        until("unfollowed child revert handled", || !cut()).await;
+        assert!(kept());
+        assert!(other());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

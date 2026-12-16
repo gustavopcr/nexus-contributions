@@ -188,6 +188,7 @@ impl Cards {
                 Block::User {
                     text,
                     from: Some(Sender::Session { .. }),
+                    rewound: false,
                     ..
                 } => {
                     for result in session_results(text).into_iter().flatten() {

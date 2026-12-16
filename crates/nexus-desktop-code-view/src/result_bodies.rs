@@ -3,9 +3,16 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::SharedString;
+use nexus_desktop_sessions::code::Block;
+use nexus_workbench::event::Sender;
 use nexus_workbench::session_results::{
-    ReadResult,
+    ReadResult, session_results,
     snapshot::{Body, Digest, Failure},
+};
+
+use crate::{
+    result_source::{ResultSource, SourceRows},
+    subsession_card::Cards,
 };
 
 #[cfg(test)]
@@ -24,7 +31,6 @@ pub struct Bodies(HashMap<Place, Entry>);
 
 struct Entry {
     result: ReadResult,
-    child_updated_at: Option<i64>,
     current: Current,
     state: State,
 }
@@ -33,6 +39,7 @@ pub enum State {
     Loading,
     Complete(Loaded),
     CheckingCopy(Loaded),
+    CopyFailed(Loaded),
     Failed(Failure),
 }
 
@@ -40,31 +47,49 @@ pub struct Loaded {
     pub text: SharedString,
     pub tests: Option<String>,
     pub digest: Digest,
+    pub source: Option<ResultSource>,
 }
 
-impl From<Body> for Loaded {
+pub struct Prepared {
+    text: SharedString,
+    tests: Option<String>,
+    digest: Digest,
+    source: Option<SourceRows>,
+}
+
+impl From<Body> for Prepared {
     fn from(body: Body) -> Self {
         Self {
             tests: nexus_workbench::branch_changes::tests_line(&body.text),
+            source: SourceRows::if_dense(&body.text),
             text: body.text.into(),
             digest: body.digest,
         }
     }
 }
 
+impl From<Prepared> for Loaded {
+    fn from(body: Prepared) -> Self {
+        Self {
+            text: body.text,
+            tests: body.tests,
+            digest: body.digest,
+            source: body.source.map(ResultSource::new),
+        }
+    }
+}
+
 impl Bodies {
-    pub fn get(&self, place: &Place, result: &ReadResult, child_updated_at: Option<i64>) -> Option<(&State, &Current)> {
+    pub fn get(&self, place: &Place, result: &ReadResult) -> Option<(&State, &Current)> {
         let entry = self.0.get(place)?;
-        (entry.result == *result && entry.child_updated_at == child_updated_at && (entry.current)())
-            .then_some((&entry.state, &entry.current))
+        (entry.result == *result && (entry.current)()).then_some((&entry.state, &entry.current))
     }
 
-    pub fn start(&mut self, place: Place, result: ReadResult, child_updated_at: Option<i64>, current: Current) {
+    pub fn start(&mut self, place: Place, result: ReadResult, current: Current) {
         self.0.insert(
             place,
             Entry {
                 result,
-                child_updated_at,
                 current,
                 state: State::Loading,
             },
@@ -74,11 +99,11 @@ impl Bodies {
     pub fn check_copy(&mut self, place: &Place, current: &Current) -> bool {
         let Some(entry) = self
             .entry(place, current)
-            .filter(|entry| matches!(entry.state, State::Complete(_)))
+            .filter(|entry| matches!(entry.state, State::Complete(_) | State::CopyFailed(_)))
         else {
             return false;
         };
-        if let State::Complete(body) = std::mem::replace(&mut entry.state, State::Loading) {
+        if let State::Complete(body) | State::CopyFailed(body) = std::mem::replace(&mut entry.state, State::Loading) {
             entry.state = State::CheckingCopy(body);
             true
         } else {
@@ -86,12 +111,12 @@ impl Bodies {
         }
     }
 
-    pub fn finish(&mut self, place: &Place, current: &Current, result: Result<Loaded, Failure>) -> bool {
+    pub fn finish(&mut self, place: &Place, current: &Current, result: Result<Prepared, Failure>) -> bool {
         let Some(entry) = self.entry(place, current) else {
             return false;
         };
         entry.state = match result {
-            Ok(body) => State::Complete(body),
+            Ok(body) => State::Complete(body.into()),
             Err(failure) => State::Failed(failure),
         };
         true
@@ -115,6 +140,10 @@ impl Bodies {
                 entry.state = State::Complete(body);
                 Some(text)
             }
+            Err(Failure::Retryable | Failure::Asleep) => {
+                entry.state = State::CopyFailed(body);
+                None
+            }
             Err(failure) => {
                 entry.state = State::Failed(failure);
                 None
@@ -128,6 +157,69 @@ impl Bodies {
             .get(place)
             .is_some_and(|entry| Arc::ptr_eq(&entry.current, current));
         matching && self.0.remove(place).is_some()
+    }
+
+    pub fn discard_revoked(&mut self) -> Vec<Place> {
+        let mut removed = Vec::new();
+        self.0.retain(|place, entry| {
+            let current = (entry.current)();
+            if !current {
+                removed.push(place.clone());
+            }
+            current
+        });
+        removed
+    }
+
+    pub fn close(&mut self, place: &Place) {
+        if self.0.get(place).is_some_and(|entry| {
+            matches!(
+                entry.state,
+                State::Complete(_) | State::CheckingCopy(_) | State::CopyFailed(_)
+            )
+        }) {
+            self.0.remove(place);
+        }
+    }
+
+    pub fn close_batch(&mut self, message: i64) {
+        self.0.retain(|place, entry| {
+            !matches!(place, Place::Frame { message: frame, .. } if *frame == message)
+                || !matches!(
+                    entry.state,
+                    State::Complete(_) | State::CheckingCopy(_) | State::CopyFailed(_)
+                )
+        });
+    }
+
+    /// Drop bodies whose result frame left the transcript or was replaced on its card.
+    pub fn retain_results(&mut self, blocks: &[Block], cards: &Cards) {
+        if self.0.is_empty() {
+            return;
+        }
+        let frames: HashMap<_, _> = blocks
+            .iter()
+            .filter_map(|block| match block.inner() {
+                Block::User {
+                    seq,
+                    text,
+                    from: Some(Sender::Session { .. }),
+                    rewound: false,
+                    ..
+                } => Some((*seq, text)),
+                _ => None,
+            })
+            .collect();
+        self.0.retain(|place, entry| match place {
+            Place::Card(child) => cards.results.get(child) == Some(&entry.result),
+            Place::Frame { message, index } => {
+                !cards.has_card(&entry.result.session_id)
+                    && frames
+                        .get(message)
+                        .and_then(|text| session_results(text))
+                        .is_some_and(|results| results.get(*index) == Some(&entry.result))
+            }
+        });
     }
 
     fn entry(&mut self, place: &Place, current: &Current) -> Option<&mut Entry> {

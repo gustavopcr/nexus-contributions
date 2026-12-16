@@ -11,7 +11,7 @@ fn frame(seq: i64) -> ReadResult {
 }
 
 #[test]
-fn an_old_read_cannot_replace_a_new_request_or_survive_its_child_changing() {
+fn an_old_read_cannot_replace_a_new_request_or_survive_its_source_changing() {
     let place = Place::Card("child".into());
     let first = frame(9);
     let second = frame(11);
@@ -22,18 +22,14 @@ fn an_old_read_cannot_replace_a_new_request_or_survive_its_child_changing() {
         move || valid.load(Ordering::SeqCst)
     });
     let mut bodies = Bodies::default();
-    bodies.start(place.clone(), first, Some(8), old.clone());
-    assert!(bodies.get(&place, &second, Some(8)).is_none());
-    bodies.start(place.clone(), second.clone(), Some(12), current.clone());
-    assert!(!bodies.finish(&place, &old, Body::new("stale".into()).map(Loaded::from)));
-    assert!(matches!(
-        bodies.get(&place, &second, Some(12)),
-        Some((State::Loading, _))
-    ));
-    assert!(bodies.finish(&place, &current, Body::new("complete".into()).map(Loaded::from)));
-    assert!(bodies.get(&place, &second, Some(13)).is_none());
+    bodies.start(place.clone(), first, old.clone());
+    assert!(bodies.get(&place, &second).is_none());
+    bodies.start(place.clone(), second.clone(), current.clone());
+    assert!(!bodies.finish(&place, &old, Body::new("stale".into()).map(Prepared::from)));
+    assert!(matches!(bodies.get(&place, &second), Some((State::Loading, _))));
+    assert!(bodies.finish(&place, &current, Body::new("complete".into()).map(Prepared::from)));
     valid.store(false, Ordering::SeqCst);
-    assert!(bodies.get(&place, &second, Some(12)).is_none());
+    assert!(bodies.get(&place, &second).is_none());
 }
 
 #[test]
@@ -42,13 +38,33 @@ fn a_copy_refusal_invalidates_the_complete_body() {
     let result = frame(9);
     let current: Current = Arc::new(|| true);
     let mut bodies = Bodies::default();
-    bodies.start(place.clone(), result.clone(), Some(8), current.clone());
-    assert!(bodies.finish(&place, &current, Body::new("complete".into()).map(Loaded::from)));
+    bodies.start(place.clone(), result.clone(), current.clone());
+    assert!(bodies.finish(&place, &current, Body::new("complete".into()).map(Prepared::from)));
     assert!(bodies.check_copy(&place, &current));
     assert!(!bodies.check_copy(&place, &current));
+    assert_eq!(bodies.finish_copy(&place, &current, Err(Failure::Retryable)), None);
+    assert!(matches!(
+        bodies.get(&place, &result),
+        Some((State::CopyFailed(body), _)) if body.text == "complete"
+    ));
+    assert!(bodies.check_copy(&place, &current));
     assert_eq!(bodies.finish_copy(&place, &current, Err(Failure::Unavailable)), None);
     assert!(matches!(
-        bodies.get(&place, &result, Some(8)),
+        bodies.get(&place, &result),
         Some((State::Failed(Failure::Unavailable), _))
     ));
+}
+
+#[test]
+fn closing_an_open_body_drops_its_text_and_keeps_an_in_flight_load() {
+    let place = Place::Card("child".into());
+    let result = frame(9);
+    let current: Current = Arc::new(|| true);
+    let mut bodies = Bodies::default();
+    bodies.start(place.clone(), result.clone(), current.clone());
+    bodies.close(&place);
+    assert!(matches!(bodies.get(&place, &result), Some((State::Loading, _))));
+    assert!(bodies.finish(&place, &current, Body::new("complete".into()).map(Prepared::from)));
+    bodies.close(&place);
+    assert!(bodies.get(&place, &result).is_none());
 }

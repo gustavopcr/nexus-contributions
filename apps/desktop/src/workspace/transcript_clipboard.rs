@@ -2,7 +2,7 @@
 
 use std::rc::{Rc, Weak};
 
-use gpui_kit::{App, ClipboardItem, Global, SharedString};
+use gpui_kit::{App, ClipboardItem, Context, Global, SharedString, Window, component::menu::PopupMenu};
 
 struct Pending(Weak<()>);
 
@@ -36,4 +36,8 @@ pub(super) fn cancel(cx: &mut App) {
 pub(super) fn write(text: String, cx: &mut App) {
     cancel(cx);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
+pub(super) fn selection_menu(menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    crate::ui::message_text::selection_menu_with(menu, window, cx, write)
 }

@@ -3177,7 +3177,7 @@ impl Render for Workspace {
                 .child(usage::listener(self.panel, &self.view, window))
                 .child(crate::selection::release_ends_selection())
                 .child(self.render_panel(window, cx))
-                .context_menu(message_text::selection_menu)
+                .context_menu(transcript_clipboard::selection_menu)
                 .into_any_element();
         }
         let palette = Palette::for_choice(self.theme, window.appearance());
@@ -3463,7 +3463,7 @@ impl Render for Workspace {
                 self.render_image_viewer(palette, window, cx)
                     .map(|viewer| deferred(viewer).with_priority(3)),
             )
-            .context_menu(message_text::selection_menu)
+            .context_menu(transcript_clipboard::selection_menu)
             .into_any_element()
     }
 }

@@ -84,14 +84,6 @@ impl Request {
         {
             return Err(Failure::Unavailable);
         }
-        let revision = || {
-            let store = workbench.store();
-            Ok::<_, String>((
-                store.last_event_seq(&self.thread_id)?,
-                store.last_event_seq(&self.child_id)?,
-            ))
-        };
-        let before = revision().map_err(|_| Failure::Retryable)?;
         // The existing reader determines provenance and confirms delivery once for this request.
         let text = workbench
             .verified_session_result(&self.thread_id, &self.child_id, self.turn_end_seq.into())
@@ -101,9 +93,6 @@ impl Request {
                 OrchCode::Halted | OrchCode::Failed => Failure::Retryable,
                 _ => Failure::Denied,
             })?;
-        if revision().map_err(|_| Failure::Retryable)? != before {
-            return Err(Failure::Retryable);
-        }
         if text.len() > MAX_RESULT_BYTES {
             return Err(Failure::TooLarge);
         }

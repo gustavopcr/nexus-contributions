@@ -158,18 +158,18 @@ fn head(card: &Card, ix: usize, child: &str, palette: Palette, cx: &mut Context<
         .on_click(cx.listener(move |this, _, _, cx| {
             let View::Code(view) = &mut this.view else { return };
             view.subsessions.toggle(&toggle);
+            let place = nexus_desktop_code_view::result_bodies::Place::Card(toggle.clone());
+            let open = view.subsessions.is_open(&toggle);
+            if !open {
+                view.result_bodies.close(&place);
+            }
             view.list.remeasure_items(ix..ix + 1);
             cx.notify();
             if shows_result
-                && view.subsessions.is_open(&toggle)
+                && open
                 && let Some(result) = view.subsessions.results.get(&toggle).cloned()
             {
-                super::super::session_result_body::opened(
-                    this,
-                    nexus_desktop_code_view::result_bodies::Place::Card(toggle.clone()),
-                    result,
-                    cx,
-                );
+                super::super::session_result_body::opened(this, place, result, cx);
             }
         }))
 }

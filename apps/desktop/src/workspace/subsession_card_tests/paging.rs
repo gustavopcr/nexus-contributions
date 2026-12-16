@@ -67,10 +67,7 @@ fn result_frame(raw: &str, seq: u32, known: bool) -> String {
 }
 
 fn raw(title: &str) -> String {
-    format!(
-        "**{title}**\n\n{}\n\né and 🙂 at the end.\n",
-        "[ref]: /synthetic\n".repeat(600)
-    )
+    format!("**{title}**\n\n[ref]: /{}\n\né and 🙂 at the end.\n", "x".repeat(9_500))
 }
 
 #[gpui_kit::test]
@@ -109,6 +106,10 @@ fn opening_a_pageable_row_reads_once_and_copy_rechecks_access(cx: &mut TestAppCo
 
     click(cx, copy);
     cx.run_until_parked();
+    let _ = answer(&pending, Ok(Err(Failure::Retryable)), cx);
+    assert!(cx.debug_bounds("load-full-session-result").is_none());
+    click(cx, copy);
+    cx.run_until_parked();
     let _ = answer(&pending, Ok(Err(Failure::Unavailable)), cx);
     click(cx, copy);
     assert_clipboard(cx, &preview_of(&raw));
@@ -124,6 +125,40 @@ fn an_open_legacy_row_waits_for_an_explicit_load(cx: &mut TestAppContext) {
     assert!(pending.lock().unwrap().is_empty());
     click(cx, "load-full-session-result");
     let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(raw).unwrap()))), cx);
+}
+
+#[gpui_kit::test]
+fn a_child_revert_clears_an_open_body_and_ignores_a_late_copy(cx: &mut TestAppContext) {
+    use nexus_workbench::event::{StoredEvent, WbEvent};
+
+    let raw = raw("Report later reverted");
+    let (workspace, cx) = open(cx, vec![results(&[result_frame(&raw, 7, true)])]);
+    let (_dir, pending) = install(&workspace, cx);
+    let copy = "session-result-1-0-body-copy";
+    click(cx, "session-result-1-0");
+    click(cx, copy);
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(raw.clone()).unwrap()))), cx);
+    assert!(cx.debug_bounds("load-full-session-result").is_none());
+    click(cx, copy);
+    let event = |seq, event| StoredEvent {
+        thread_id: "t_tax".into(),
+        at: seq,
+        seq,
+        event,
+    };
+    let push = |event, cx: &mut VisualTestContext| {
+        workspace.update(cx, |ws, cx| {
+            ws.code_state.run_fixtures[PARENT].result_event_for_test(&event);
+            crate::workspace::session_result_body::discard_revoked(ws, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    push(event(8, WbEvent::Read { seq: 7 }), cx);
+    assert!(cx.debug_bounds("load-full-session-result").is_none());
+    push(event(9, WbEvent::Revert { turn: 6, files: 0 }), cx);
+    assert!(cx.debug_bounds("load-full-session-result").is_some());
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, &preview_of(&raw));
 }
 
 #[gpui_kit::test]

@@ -12,7 +12,7 @@ use crate::event::{StoredEvent, WbEvent};
 use crate::linked::Halt;
 use crate::orchestra::{ResultPageAccess, tools::READ_SESSION_RESULT};
 use crate::session_results::ResultAvailability;
-use crate::store::ThreadRecord;
+use crate::store::{Reader, ThreadRecord};
 
 /// Raw UTF-8 bytes per page. Even JSON control escapes fit under the tool output cap.
 pub const MAX_RESULT_PAGE_BYTES: usize = 4 * 1024;
@@ -101,7 +101,7 @@ impl Workbench {
             return Ok(unavailable);
         }
         // A diagnostic or composed preview cannot identify a page of the original turn.
-        if self.readable_answer(child, parent_id, end)?.as_deref() != Some(text.as_str()) {
+        if Self::readable_answer(self.reader(), child, parent_id, end)?.as_deref() != Some(text.as_str()) {
             return Ok(unavailable);
         }
         let access = self.result_page_access(&parent.summary);
@@ -111,14 +111,19 @@ impl Workbench {
         ))
     }
 
-    fn readable_answer(&self, child: &ThreadRecord, parent_id: &str, end: &End) -> crate::Result<Option<String>> {
+    fn readable_answer(
+        reader: &Reader,
+        child: &ThreadRecord,
+        parent_id: &str,
+        end: &End,
+    ) -> crate::Result<Option<String>> {
         if end.error.is_some() {
             return Ok(None);
         }
-        let Some(start) = self.parent_answer_start(child, parent_id, end)? else {
+        let Some(start) = Self::parent_answer_start(reader, child, parent_id, end)? else {
             return Ok(None);
         };
-        self.reader().last_text(&child.summary.id, start, end.seq)
+        reader.last_text(&child.summary.id, start, end.seq)
     }
 
     /// Reads a page of the final answer at the original positive turn-end sequence.
@@ -160,11 +165,8 @@ impl Workbench {
         child_id: &str,
         turn_end_seq: i64,
     ) -> Result<String, OrchError> {
-        let Some(parent) = self
-            .reader()
-            .thread(parent_id)?
-            .filter(|parent| self.in_scope(&parent.scope))
-        else {
+        let reader = self.reader().read_snapshot()?;
+        let Some(parent) = reader.thread(parent_id)?.filter(|parent| self.in_scope(&parent.scope)) else {
             return refuse(
                 OrchCode::OrgMismatch,
                 "That session is not in the organization Nexus is signed in to.",
@@ -176,7 +178,7 @@ impl Workbench {
         if let Some(halt) = Halt::of(&parent) {
             return refuse(OrchCode::Halted, crate::linked::halts::refusal(halt));
         }
-        let child = self.direct_child(parent_id, child_id)?;
+        let child = Self::direct_child_in(&reader, parent_id, child_id)?;
         if child.scope != parent.scope {
             return refuse(
                 OrchCode::NotYourSession,
@@ -188,12 +190,10 @@ impl Workbench {
             return Err(unavailable());
         }
 
-        let reader = self.reader();
-        let end = self
-            .turn_end_through(child_id, turn_end_seq)?
+        let end = Self::turn_end_in(&reader, child_id, turn_end_seq)?
             .filter(|end| end.seq == turn_end_seq)
             .ok_or_else(unavailable)?;
-        let text = self.readable_answer(&child, parent_id, &end)?.ok_or_else(unavailable)?;
+        let text = Self::readable_answer(&reader, &child, parent_id, &end)?.ok_or_else(unavailable)?;
         if super::fits_result_message(&text) {
             return Err(unavailable());
         }
@@ -257,13 +257,23 @@ impl Workbench {
             }
         }
 
+        if !self.in_scope(&parent.scope) {
+            return refuse(
+                OrchCode::OrgMismatch,
+                "That session is not in the organization Nexus is signed in to.",
+            );
+        }
         Ok(text)
     }
 
     /// A frame proves delivery, but first results and subscriptions can include a person's turn.
-    fn parent_answer_start(&self, record: &ThreadRecord, parent: &str, end: &End) -> crate::Result<Option<i64>> {
+    fn parent_answer_start(
+        reader: &Reader,
+        record: &ThreadRecord,
+        parent: &str,
+        end: &End,
+    ) -> crate::Result<Option<i64>> {
         let id = &record.summary.id;
-        let reader = self.reader();
         let events = reader.events_after(id, 0)?;
         let spans = crate::reverted_spans(&events);
         let Some(start) = events

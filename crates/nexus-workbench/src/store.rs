@@ -471,13 +471,28 @@ fn memory_uri() -> String {
 pub struct Reader {
     target: Arc<Target>,
     idle: Arc<Mutex<Vec<Connection>>>,
+    snapshot: Option<Arc<Mutex<Connection>>>,
     /// Whether a failed open was already logged: callers often drop read errors, so the first one is said out loud.
     warned: Arc<AtomicBool>,
 }
 
 impl Reader {
+    /// Pin a read transaction for a proof that spans records in several logs.
+    pub(crate) fn read_snapshot(&self) -> Result<Self> {
+        let db = self.target.open_reader()?;
+        db.pragma_update(None, "read_uncommitted", false).map_err(sql)?;
+        db.execute_batch("BEGIN DEFERRED").map_err(sql)?;
+        Ok(Self {
+            snapshot: Some(Arc::new(Mutex::new(db))),
+            ..self.clone()
+        })
+    }
+
     /// Runs `read` on a connection of its own, so a long read does not hold up other reads.
     fn with<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if let Some(snapshot) = &self.snapshot {
+            return read(&snapshot.lock().unwrap_or_else(|p| p.into_inner()));
+        }
         let pooled = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
         let db = match pooled {
             Some(db) => db,
@@ -975,6 +990,7 @@ impl Store {
         Reader {
             target: self.target.clone(),
             idle: Arc::new(Mutex::new(Vec::new())),
+            snapshot: None,
             warned: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -2336,6 +2352,32 @@ pub(crate) use tests::record as test_record;
 mod tests {
     use super::*;
     use crate::event::Worktree;
+
+    #[test]
+    fn a_result_proof_reads_one_revision_while_the_parent_appends_and_rewinds() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("snapshot.sqlite3")).unwrap();
+        let project = store.add_project(temp.path(), 1).unwrap();
+        let mut parent = record("parent", "scope");
+        parent.summary.project_id = project.id;
+        store.insert_thread(&parent).unwrap();
+        let first = WbEvent::Read { seq: 1 };
+        store.append("parent", 1, &first).unwrap();
+        let reader = store.reader();
+        let proof = reader.read_snapshot().unwrap();
+        assert_eq!(proof.latest_event_seq("parent").unwrap(), 1);
+        store.append("parent", 2, &WbEvent::Read { seq: 2 }).unwrap();
+        assert_eq!(proof.events_after("parent", 0).unwrap().len(), 1);
+        assert_eq!(reader.events_after("parent", 0).unwrap().len(), 2);
+        let rewind = WbEvent::Rewind {
+            before: 1,
+            cursor: None,
+        };
+        store.append("parent", 3, &rewind).unwrap();
+        assert_eq!(proof.events_after("parent", 0).unwrap()[0].event, first);
+        let fresh = reader.read_snapshot().unwrap();
+        assert_eq!(fresh.events_after("parent", 0).unwrap()[2].event, rewind);
+    }
 
     #[test]
     fn opens_a_file_from_before_effort_worktrees_accounts_and_links() {

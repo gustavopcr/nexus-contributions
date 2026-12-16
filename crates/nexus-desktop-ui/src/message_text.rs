@@ -261,6 +261,17 @@ pub fn selection_menu(
     window: &mut Window,
     cx: &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>,
 ) -> gpui_kit::component::menu::PopupMenu {
+    selection_menu_with(menu, window, cx, |text, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+    })
+}
+
+pub fn selection_menu_with(
+    menu: gpui_kit::component::menu::PopupMenu,
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<gpui_kit::component::menu::PopupMenu>,
+    copy: impl Fn(String, &mut App) + 'static,
+) -> gpui_kit::component::menu::PopupMenu {
     use gpui_kit::base::TextSelection;
     use gpui_kit::component::menu::PopupMenuItem;
     let text = TextSelection::selected_text(window, cx);
@@ -269,9 +280,7 @@ pub fn selection_menu(
     if text.is_empty() {
         return menu;
     }
-    menu.item(PopupMenuItem::new(tr("Copy")).on_click(move |_, _, cx| {
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
-    }))
+    menu.item(PopupMenuItem::new(tr("Copy")).on_click(move |_, _, cx| copy(text.clone(), cx)))
 }
 
 #[cfg(test)]

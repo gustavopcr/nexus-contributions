@@ -997,7 +997,11 @@ impl Workbench {
     }
 
     fn turn_end_through(&self, thread_id: &str, through: i64) -> crate::Result<Option<End>> {
-        let ends = self.reader().turn_ends_through(thread_id, through)?;
+        Self::turn_end_in(self.reader(), thread_id, through)
+    }
+
+    fn turn_end_in(reader: &crate::store::Reader, thread_id: &str, through: i64) -> crate::Result<Option<End>> {
+        let ends = reader.turn_ends_through(thread_id, through)?;
         let mut ends = ends.into_iter().filter_map(|stored| match stored.event {
             WbEvent::TurnEnd {
                 turn_id, status, error, ..
@@ -2714,7 +2718,15 @@ impl Workbench {
 
     /// The session `child_id` if `parent_id` started it, else `not_your_session`.
     pub(super) fn direct_child(&self, parent_id: &str, child_id: &str) -> Result<ThreadRecord, OrchError> {
-        match self.reader().thread(child_id)? {
+        Self::direct_child_in(self.reader(), parent_id, child_id)
+    }
+
+    fn direct_child_in(
+        reader: &crate::store::Reader,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<ThreadRecord, OrchError> {
+        match reader.thread(child_id)? {
             Some(child) if child.summary.parent_thread_id.as_deref() == Some(parent_id) => Ok(child),
             _ => refuse(
                 OrchCode::NotYourSession,

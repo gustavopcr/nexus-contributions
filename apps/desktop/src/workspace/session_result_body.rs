@@ -5,7 +5,10 @@ use std::sync::Arc;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use nexus_desktop_code_view::result_bodies::{Current, Loaded, Place, State};
+use nexus_desktop_code_view::{
+    result_bodies::{Current, Place, Prepared, State},
+    view::CodeView,
+};
 use nexus_workbench::event::Sender;
 use nexus_workbench::session_results::{
     ReadResult, ResultAvailability,
@@ -19,18 +22,14 @@ use super::{
 };
 use crate::{code::Block, i18n::tr, palette::Palette};
 
-fn child_version(ws: &Workspace, result: &ReadResult) -> Option<i64> {
-    ws.session_by_id(&result.session_id).map(|child| child.updated_at)
-}
-
 fn cached<'a>(ws: &'a Workspace, place: &Place, result: &ReadResult) -> Option<(&'a State, &'a Current)> {
     let View::Code(view) = &ws.view else { return None };
-    view.result_bodies.get(place, result, child_version(ws, result))
+    view.result_bodies.get(place, result)
 }
 
 pub(super) fn body_tests(ws: &Workspace, place: &Place, result: &ReadResult) -> Option<String> {
     match cached(ws, place, result) {
-        Some((State::Complete(body) | State::CheckingCopy(body), _)) => body.tests.clone(),
+        Some((State::Complete(body) | State::CheckingCopy(body) | State::CopyFailed(body), _)) => body.tests.clone(),
         _ => nexus_workbench::branch_changes::tests_line(result.preview_text()),
     }
 }
@@ -51,15 +50,15 @@ pub(super) fn render(
         return session_message_body::render(id, &result.text, palette);
     }
     let state = cached(ws, &place, result).map(|(state, _)| state);
-    if let Some(State::Complete(body) | State::CheckingCopy(body)) = state {
-        let label = if matches!(state, Some(State::CheckingCopy(_))) {
-            tr("Checking access…")
-        } else {
-            tr("Copy")
+    if let Some(State::Complete(body) | State::CheckingCopy(body) | State::CopyFailed(body)) = state {
+        let label = match state {
+            Some(State::CheckingCopy(_)) => tr("Checking access…"),
+            Some(State::CopyFailed(_)) => tr("Retry Copy"),
+            _ => tr("Copy"),
         };
-        return session_message_body::render_with_copy(
+        return session_message_body::render_retrieved(
             id,
-            body.text.clone(),
+            body,
             palette,
             label,
             action(&view.id, &place, result, Trigger::Copy, cx),
@@ -81,7 +80,7 @@ pub(super) fn render(
                 .replace("{size}", &MAX_RESULT_MIB.to_string())
                 .into(),
         ),
-        Some(State::Complete(_) | State::CheckingCopy(_)) => unreachable!(),
+        Some(State::Complete(_) | State::CheckingCopy(_) | State::CopyFailed(_)) => unreachable!(),
         None if result.page_request().is_none() => Some(tr("The full result is unavailable.")),
         None => None,
     };
@@ -116,12 +115,7 @@ pub(super) fn render(
         .children(message.map(|message| status(message, palette)))
         .children(open)
         .children(load)
-        .child(session_message_body::render_labelled(
-            id,
-            result.preview_text(),
-            palette,
-            tr("Copy preview"),
-        ))
+        .child(session_message_body::render_preview(id, result.preview_text(), palette))
 }
 
 fn action(
@@ -193,6 +187,7 @@ fn row(ws: &Workspace, parent: &str, place: &Place, result: &ReadResult) -> Opti
                             seq,
                             text,
                             from: Some(Sender::Session { thread_id, .. }),
+                            rewound: false,
                             ..
                         } if seq == message => Some((row, (text, thread_id))),
                         _ => None,
@@ -213,10 +208,41 @@ enum Trigger {
     Copy,
 }
 
+fn open(view: &CodeView, place: &Place) -> bool {
+    match place {
+        Place::Card(child) => view.subsessions.is_open(child),
+        Place::Frame { message, index } => {
+            !view.messages_turned.contains(&(*message, None))
+                && view.messages_turned.contains(&(*message, Some(*index)))
+        }
+    }
+}
+
 pub(super) fn opened(ws: &mut Workspace, place: Place, result: ReadResult, cx: &mut Context<Workspace>) {
     let View::Code(view) = &ws.view else { return };
     let parent = view.id.clone();
     read(ws, &parent, place, result, Trigger::Open, cx);
+}
+
+pub(super) fn discard_revoked(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    let View::Code(view) = &mut ws.view else { return };
+    let revoked = view.result_bodies.discard_revoked();
+    if revoked.is_empty() {
+        return;
+    }
+    for place in revoked {
+        let row = match place {
+            Place::Card(child) => view.subsessions.starts.get(&child).copied(),
+            Place::Frame { message, .. } => view
+                .blocks
+                .iter()
+                .position(|block| matches!(block.inner(), Block::User { seq, .. } if *seq == message)),
+        };
+        if let Some(row) = row {
+            view.list.remeasure_items(row..row + 1);
+        }
+    }
+    cx.notify();
 }
 
 fn read(
@@ -230,7 +256,9 @@ fn read(
     let (expected, original) = match (trigger, cached(ws, &place, &result)) {
         (Trigger::Open, None) if result.availability == ResultAvailability::Pageable => (None, None),
         (Trigger::Button, None | Some((State::Failed(_), _))) => (None, None),
-        (Trigger::Copy, Some((State::Complete(body), current))) => (Some(body.digest), Some(current.clone())),
+        (Trigger::Copy, Some((State::Complete(body) | State::CopyFailed(body), current))) => {
+            (Some(body.digest), Some(current.clone()))
+        }
         _ => return,
     };
     let Some(ix) = row(ws, parent, &place, &result) else {
@@ -240,14 +268,14 @@ fn read(
         return;
     };
     let prefix = prefix.to_owned();
-    let version = child_version(ws, &result);
     let source = source(ws, parent).filter(|(_, current)| current());
     let current: Current = original
         .or_else(|| {
-            source.as_ref().map(|(_, current)| {
+            source.as_ref().map(|(runs, current)| {
                 let source = current.clone();
+                let revision = runs.result_revision(&result.session_id, turn_end_seq);
                 // Each read has its own identity even if it uses the same source.
-                Arc::new(move || source()) as Current
+                Arc::new(move || source() && revision()) as Current
             })
         })
         .unwrap_or_else(|| Arc::new(|| true));
@@ -260,8 +288,7 @@ fn read(
             return;
         }
     } else {
-        view.result_bodies
-            .start(place.clone(), result.clone(), version, current.clone());
+        view.result_bodies.start(place.clone(), result.clone(), current.clone());
     }
     view.list.remeasure_items(ix..ix + 1);
     cx.notify();
@@ -286,7 +313,7 @@ fn read(
                 background
                     .spawn(async move {
                         if body.text.starts_with(&prefix) && body.text.len() > prefix.len() {
-                            Ok(Some(Loaded::from(body)))
+                            Ok(Some(Prepared::from(body)))
                         } else {
                             Err(Failure::Unavailable)
                         }
@@ -299,9 +326,8 @@ fn read(
         };
         if let Err(error) = this.update(cx, |ws, cx| {
             let ix = row(ws, &parent, &place, &result);
-            let still_current = child_version(ws, &result) == version && current();
             let View::Code(view) = &mut ws.view else { return };
-            let Some(ix) = ix.filter(|_| still_current) else {
+            let Some(ix) = ix.filter(|_| current() && open(view, &place)) else {
                 if view.result_bodies.discard(&place, &current)
                     && let Some(ix) = ix
                 {
@@ -311,15 +337,7 @@ fn read(
                 return;
             };
             if expected.is_some() {
-                let open = match &place {
-                    Place::Card(child) => view.subsessions.is_open(child),
-                    Place::Frame { message, index } => {
-                        !view.messages_turned.contains(&(*message, None))
-                            && view.messages_turned.contains(&(*message, Some(*index)))
-                    }
-                };
                 if let Some(text) = view.result_bodies.finish_copy(&place, &current, outcome.map(|_| ()))
-                    && open
                     && let Some(copy) = copy
                 {
                     copy.finish(text, cx);
