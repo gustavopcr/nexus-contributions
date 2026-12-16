@@ -186,7 +186,8 @@ pub enum CloudStart {
 const GATEWAY_START_CODES: [&str; 3] = ["depth_limit", "fan_out_limit", "invalid_started_by"];
 
 /// Whether `call` (a `tool` call with its result in) started a cloud subsession, or tried and was refused. A refusal
-/// counts as a cloud one when the agent asked for the cloud (`location`) or Gateway refused it. None for a local child.
+/// counts as a cloud one when the agent asked for the cloud (`location` in the input), the error names the cloud
+/// (`location` in the error) or Gateway refused it. None for a local child.
 pub fn cloud_start(tool: &str, call: &ToolCall) -> Option<CloudStart> {
     if !matches!(tool, "start_session" | "mcp__nexus_app__start_session") {
         return None;
@@ -208,8 +209,10 @@ pub fn cloud_start(tool: &str, call: &ToolCall) -> Option<CloudStart> {
         return (started && field("location") == Some("cloud")).then_some(CloudStart::Starting);
     }
     let asked = call.input.get("location").and_then(Value::as_str) == Some("cloud");
+    // The error names the place a refused start was to run in, such as Cloud picked on the start card.
+    let placed = field("location") == Some("cloud");
     let gateway = field("code").is_some_and(|code| GATEWAY_START_CODES.contains(&code));
-    if !asked && !gateway {
+    if !asked && !placed && !gateway {
         return None;
     }
     // Claude Code wraps its own refusals in a tag, as the failed row strips it.
@@ -3440,6 +3443,14 @@ mod handoff_tests {
             cloud_start(tool, &call(Some("cloud"), failed, true)),
             Some(CloudStart::Refused(
                 "This computer can't start a cloud subsession.".into()
+            ))
+        );
+        // The agent asked for this computer and the person picked Cloud on the start card: the error names the place.
+        let picked = r#"{"code":"failed","message":"Cloud machines are having trouble right now.","location":"cloud"}"#;
+        assert_eq!(
+            cloud_start(tool, &call(Some("local"), picked, true)),
+            Some(CloudStart::Refused(
+                "Cloud machines are having trouble right now.".into()
             ))
         );
         assert_eq!(
