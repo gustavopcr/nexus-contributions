@@ -1069,7 +1069,7 @@ pub fn launch_agent(agent: Agent, argv: &[String], ctx: &Context, config: &Confi
         }
         Agent::Codex | Agent::Antigravity | Agent::Opencode | Agent::Grok => {}
     }
-    let (mut launch_args, mut launch_env) = agent_launch(
+    let (mut launch_args, launch_env) = agent_launch(
         agent,
         LaunchOptions {
             route,
