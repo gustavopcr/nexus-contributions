@@ -1597,6 +1597,13 @@ impl Workspace {
                     .ok();
                 }
             }),
+            codex_team_api: std::rc::Rc::new({
+                let this = this.clone();
+                move |window, cx| {
+                    this.update(cx, |workspace, cx| workspace.codex_cloud_on_team_api(window, cx))
+                        .ok();
+                }
+            }),
             team: std::rc::Rc::new({
                 let this = this.clone();
                 move |cx| {
