@@ -19,8 +19,16 @@ use super::who_pays::{self, AccountRow, BudgetWords, Gauge, PayFacts, Payer, Str
 use crate::PageId;
 use crate::palette::Palette;
 
-/// Opens a Settings page from the strip's pop-ups. The workspace gives it.
+/// Opens a Settings page from the strip's pop-ups.
 pub type OpenPage = Rc<dyn Fn(PageId, &mut Window, &mut App)>;
+
+/// What the strip reads from the window that shows the page. The page reads the facts each time it draws, so a
+/// budget or plan setting that changes under an open page shows at once.
+#[derive(Clone)]
+pub struct PayLinks {
+    pub facts: Rc<dyn Fn(&App) -> PayFacts>,
+    pub open_page: OpenPage,
+}
 
 /// Which pop-up of the strip is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,17 +41,18 @@ const MENU_WIDTH: f32 = 260.;
 const GAUGE_WIDTH: f32 = 300.;
 
 impl BotPage {
-    /// What the window knows about plans and the person's budget.
-    pub fn set_pay_facts(&mut self, facts: PayFacts, cx: &mut Context<Self>) {
-        if self.pay.facts != facts {
-            self.pay.facts = facts;
-            cx.notify();
-        }
+    /// Where the strip reads plans and the person's budget, and how its links open Settings.
+    pub fn set_pay_links(&mut self, links: PayLinks) {
+        self.pay.links = Some(links);
     }
 
-    /// How the strip's links open Settings.
-    pub fn set_open_page(&mut self, open: OpenPage) {
-        self.pay.open_page = Some(open);
+    /// What the window knows now about plans and the person's budget. Nothing known without links.
+    pub(super) fn pay_facts(&self, cx: &App) -> PayFacts {
+        self.pay
+            .links
+            .as_ref()
+            .map(|links| (links.facts)(cx))
+            .unwrap_or_default()
     }
 
     fn toggle_pop(&mut self, pop: Pop, cx: &mut Context<Self>) {
@@ -123,7 +132,7 @@ impl BotPage {
 
     pub(super) fn open_page(&mut self, page: PageId, window: &mut Window, cx: &mut Context<Self>) {
         self.pay.pop = None;
-        if let Some(open) = self.pay.open_page.clone() {
+        if let Some(open) = self.pay.links.as_ref().map(|links| links.open_page.clone()) {
             open(page, window, cx);
         }
         cx.notify();
@@ -136,7 +145,8 @@ impl BotPage {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let strip = who_pays::strip(bot, &self.pay.facts)?;
+        let facts = self.pay_facts(cx);
+        let strip = who_pays::strip(bot, &facts)?;
         let saving = matches!(
             self.bots.read(cx).saving(&self.id),
             nexus_desktop_models::bots::WriteState::Sending
@@ -223,12 +233,13 @@ impl BotPage {
                 |this, _, cx| this.toggle_pop(Pop::Gauge, cx),
             );
         let payer = strip.payer;
+        let budget = self.pay_facts(cx).budget;
         let card = crate::motion::presence("bot-pay-gauge-card", open, cx).map(|phase| {
             let body = glass_menu_box("bot-pay-gauge-box", GAUGE_WIDTH, palette)
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_pop(Pop::Gauge, cx)));
             let body = match payer {
                 Payer::Plan => self.render_accounts(body, palette, cx),
-                Payer::Budget => render_budget(body, self.pay.facts.budget.as_ref(), palette, cx),
+                Payer::Budget => render_budget(body, budget.as_ref(), palette, cx),
             };
             pop_layer(phase.menu("bot-pay-gauge-pop", 4., body))
         });
@@ -287,13 +298,12 @@ impl BotPage {
     }
 }
 
-/// What the strip keeps: the window's facts, the open pop-up and the accounts last read.
+/// What the strip keeps: its links to the window, the open pop-up and the accounts last read.
 #[derive(Default)]
 pub(super) struct PayState {
-    pub facts: PayFacts,
+    pub links: Option<PayLinks>,
     pub pop: Option<Pop>,
     pub accounts: Option<BotAccounts>,
-    pub open_page: Option<OpenPage>,
 }
 
 /// The person's own budget: what is used of it and when it resets.

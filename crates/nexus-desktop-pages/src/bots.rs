@@ -32,7 +32,7 @@ mod run_blocks;
 mod transcript;
 mod who_pays;
 use composer::BotComposer;
-pub use pay_strip::OpenPage;
+pub use pay_strip::{OpenPage, PayLinks};
 use transcript::BotChat;
 pub use who_pays::{BudgetWords, PayFacts};
 

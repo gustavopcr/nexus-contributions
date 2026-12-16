@@ -426,7 +426,7 @@ impl BotPage {
             // Only where the strip lets the person pick the plan.
             Act::UsePlan => bots
                 .bot(&self.id)
-                .and_then(|bot| super::who_pays::strip(bot, &self.pay.facts))
+                .and_then(|bot| super::who_pays::strip(bot, &self.pay_facts(cx)))
                 .is_some_and(|strip| strip.locked.is_none()),
         }
     }
