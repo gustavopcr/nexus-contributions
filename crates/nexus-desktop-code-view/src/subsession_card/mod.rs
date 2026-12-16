@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus_desktop_sessions::code::{Block, Todo};
+use nexus_desktop_sessions::code::{Block, CloudStart, Todo, cloud_start};
 use nexus_workbench::crew_fold::CrewFolder;
 use nexus_workbench::event::{Sender, SessionAgent, StoredEvent, WbEvent};
 use nexus_workbench::session_results::{ReadResult, session_results};
@@ -54,6 +54,8 @@ pub struct Cards {
     pub folds: HashMap<String, Fold>,
     /// The blocks whose task card shows the whole prompt ("Show more").
     pub prompts_open: HashSet<String>,
+    /// The subsessions Gateway started in the cloud (`code::cloud_start`).
+    pub cloud: HashSet<String>,
 }
 
 /// A block the person opened or folded.
@@ -167,11 +169,15 @@ impl Cards {
     pub fn index_blocks(&mut self, blocks: &[Block]) {
         self.starts.clear();
         self.results.clear();
+        self.cloud.clear();
         for (ix, block) in blocks.iter().enumerate() {
             match block.inner() {
-                Block::Tool { call, .. } => {
+                Block::Tool { call, name, .. } => {
                     if let Some(child) = call.output.as_ref().and_then(|output| output.subsession.as_ref()) {
                         self.starts.entry(child.clone()).or_insert(ix);
+                        if cloud_start(name, call) == Some(CloudStart::Starting) {
+                            self.cloud.insert(child.clone());
+                        }
                         if let Some(prompt) = block::prompt_of(&call.input) {
                             self.prompts.entry(child.clone()).or_insert(prompt);
                         }
@@ -249,6 +255,10 @@ pub struct Card {
     pub agent: Option<SessionAgent>,
     pub model: Option<String>,
     pub state: CardState,
+    /// The head leads with the cloud mark in place of the state mark (`rules::cloud_mark`).
+    pub cloud: bool,
+    /// The shimmering words at the head's right end: "Starting in the cloud" (`rules::head_note`).
+    pub note: Option<&'static str>,
     pub step: Option<String>,
     pub time: Option<String>,
     pub branch: Option<String>,
