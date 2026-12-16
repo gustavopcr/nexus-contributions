@@ -785,6 +785,7 @@ impl CodeRunner {
             watch_notice_limit: settings.watch_notice_limit,
             subsessions: settings.subsessions_on(),
             subsessions_first_start: settings.subsessions().first_start,
+            subsessions_runs_on: settings.subsessions().runs_on,
             cross_agent_off: settings.subsessions().cross_agent_off,
             cross_project_on: settings.subsessions().cross_project_on,
             subsession_agents: settings.subsessions().agents,
@@ -2026,6 +2027,14 @@ impl CodeRunner {
     /// Stop every agent (each gets a few seconds to end its turn) and end its Nexus session. Blocks: called as the
     /// app quits, so the agents are not cut off.
     pub fn shutdown(&self) {
+        self.shutdown_runner(false);
+    }
+
+    pub fn shutdown_for_update(&self) {
+        self.shutdown_runner(true);
+    }
+
+    fn shutdown_runner(&self, update: bool) {
         // Revoke attached as well as detached continuations before any shutdown wait.
         // Admitted Commands may still hold this runner while their receipts finish.
         self.host
@@ -2041,9 +2050,16 @@ impl CodeRunner {
             return;
         }
         let workbench = self.api.workbench().clone();
-        let _ = self
-            .runtime
-            .block_on(async move { tokio::time::timeout(Duration::from_secs(15), workbench.shutdown()).await });
+        let _ = self.runtime.block_on(async move {
+            let stop = async {
+                if update {
+                    workbench.shutdown_for_update().await;
+                } else {
+                    workbench.shutdown().await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(15), stop).await
+        });
     }
 
     /// Run a command on the runtime and hand its answer back to whoever asked, not to the UI's events.
