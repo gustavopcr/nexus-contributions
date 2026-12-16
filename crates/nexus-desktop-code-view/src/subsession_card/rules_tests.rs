@@ -41,6 +41,12 @@ fn a_card_runs_then_needs_you_then_ends_as_its_result_says() {
     assert_eq!(ended(ResultStatus::Completed), CardState::Completed);
     assert_eq!(ended(ResultStatus::Failed), CardState::Failed);
     assert_eq!(ended(ResultStatus::Stopped), CardState::Stopped);
+    assert_eq!(
+        ended(ResultStatus::Stalled),
+        CardState::Needs,
+        "a stalled child waits on someone"
+    );
+    assert_eq!(ended(ResultStatus::Waiting), CardState::Running, "more is to come");
     assert_eq!(card_state(Some(Status::Failed), false, None), CardState::Failed);
     assert_eq!(card_state(Some(Status::Idle), false, None), CardState::Completed);
     assert_eq!(
@@ -121,20 +127,6 @@ fn changes_show_once_the_branch_changed_something() {
     assert_eq!(Changes { files: 1, ..changes }.files_label(), "· 1 file");
     assert_eq!(shown_changes(Some(Changes::default())), None);
     assert_eq!(shown_changes(None), None);
-}
-
-#[test]
-fn the_summary_drops_the_tests_line_and_is_cut_short() {
-    let text = "Totals now round once,\nafter summing.\nTests: cargo test -p checkout, 41 passed";
-    assert_eq!(
-        summary(text, Some("Tests: cargo test -p checkout, 41 passed")).as_deref(),
-        Some("Totals now round once, after summing.")
-    );
-    assert_eq!(summary("Tests: all passed", None), None);
-    let long = "word ".repeat(100);
-    let cut = summary(&long, None).expect("a summary");
-    assert_eq!(cut.chars().count(), SUMMARY_CHARS);
-    assert!(cut.ends_with('…'));
 }
 
 #[test]

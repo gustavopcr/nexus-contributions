@@ -31,7 +31,7 @@ fn only_codex_on_macos_is_left_out() {
 fn every_plan_closes_the_cli_folder_and_keeps_pages_open() {
     let home = Path::new("/home/a");
     for os in [Os::Mac, Os::Linux, Os::Windows] {
-        let plan = plan(os, home, None, &env(&[]), None, false);
+        let plan = plan(os, home, &env(&[]), None, false, None);
         assert_eq!(plan.closed[0], home.join(".nexus"), "{os:?}");
         let nexus = home.join(".nexus");
         assert_eq!(
@@ -46,25 +46,25 @@ fn every_plan_closes_the_cli_folder_and_keeps_pages_open() {
 fn linux_closes_the_config_folder_and_the_bus_only_with_the_keyring() {
     let home = Path::new("/home/a");
     let vars = env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
-    let plan_file = plan(Os::Linux, home, None, &vars, None, false);
+    let plan_file = plan(Os::Linux, home, &vars, None, false, None);
     assert_eq!(
         plan_file.closed,
         [
             home.join(".nexus"),
             home.join(".config").join("xyz.nexus.desktop"),
-            PathBuf::from("/run/user/1000/xyz.nexus.desktop"),
+            home.join(".nexus-secrets")
         ]
     );
     assert!(plan_file.files.is_empty());
 
-    let with_keyring = plan(Os::Linux, home, None, &vars, None, true);
+    let with_keyring = plan(Os::Linux, home, &vars, None, true, None);
     assert_eq!(with_keyring.files, [PathBuf::from("/run/user/1000/bus")]);
     assert!(with_keyring.closed.contains(&PathBuf::from("/run/user/1000/keyring")));
 
-    let moved = plan(Os::Linux, home, None, &env(&[("XDG_CONFIG_HOME", "/cfg")]), None, false);
+    let moved = plan(Os::Linux, home, &env(&[("XDG_CONFIG_HOME", "/cfg")]), None, false, None);
     assert!(moved.closed.contains(&PathBuf::from("/cfg/xyz.nexus.desktop")));
     // A relative XDG_CONFIG_HOME is ignored, as the spec says.
-    let relative = plan(Os::Linux, home, None, &env(&[("XDG_CONFIG_HOME", "cfg")]), None, false);
+    let relative = plan(Os::Linux, home, &env(&[("XDG_CONFIG_HOME", "cfg")]), None, false, None);
     assert!(
         relative
             .closed
@@ -73,79 +73,65 @@ fn linux_closes_the_config_folder_and_the_bus_only_with_the_keyring() {
 }
 
 #[test]
-fn windows_closes_the_sealed_vault_and_macos_nothing_more() {
+fn windows_closes_the_sealed_vault_and_macos_only_the_secrets() {
     let home = Path::new("/home/a");
     let sealed = Path::new("/local/nexus-desktop-gpui/sealed");
-    let windows = plan(Os::Windows, home, None, &env(&[]), Some(sealed), false);
+    let windows = plan(Os::Windows, home, &env(&[]), Some(sealed), false, None);
     assert_eq!(windows.closed, [home.join(".nexus"), sealed.to_path_buf()]);
-    let mac = plan(Os::Mac, home, None, &env(&[]), Some(sealed), true);
-    assert_eq!(mac.closed, [home.join(".nexus")]);
+    let mac = plan(Os::Mac, home, &env(&[]), Some(sealed), true, None);
+    assert_eq!(mac.closed, [home.join(".nexus"), home.join(".nexus-secrets")]);
     assert!(mac.files.is_empty());
 }
 
-/// The background service's token and its sockets close; the rest of the data folder and its `run` stay open.
 #[test]
-fn the_background_service_s_token_and_sockets_close() {
+fn only_the_launching_sessions_folder_is_open_in_the_secrets_base() {
     let home = Path::new("/home/a");
-    let data = home.join(".local/share/xyz.nexus.desktop");
-    let run = data.join("run");
-    let runtime = PathBuf::from("/run/user/1000/xyz.nexus.desktop");
-    let vars = env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]);
-    for os in [Os::Linux, Os::Mac] {
-        let plan = plan(os, home, Some(&data), &vars, None, false);
-        // Closed: in a closed folder and not in an open one, or a closed file.
-        let closed = |path: &Path| {
-            let folder = plan.closed.iter().any(|dir| path.starts_with(dir))
-                && !plan.open.iter().any(|dir| path.starts_with(dir));
-            folder || plan.files.iter().any(|file| file == path)
-        };
-        for path in [
-            data.join("token"),
-            run.join("service.sock"),
-            run.join("sessions.sock"),
-            runtime.join("service.sock"),
-            runtime.join("sessions.sock"),
-        ] {
-            assert!(closed(&path), "{os:?}: {} stays open", path.display());
+    let base = secrets_base(home);
+    assert_eq!(base, home.join(".nexus-secrets"));
+    let session = base.join("launching");
+    let other = base.join("other");
+    for os in [Os::Linux, Os::Mac, Os::Windows] {
+        let baseline = plan(os, home, &env(&[]), None, false, None);
+        let with_session = plan(os, home, &env(&[]), None, false, Some(&session));
+        assert!(!with_session.closed.contains(&other), "{os:?}");
+        assert!(!with_session.open.contains(&other), "{os:?}");
+        if os == Os::Windows {
+            // All sandboxed agents share the RESTRICTED SID there: the folder stays open.
+            assert!(!with_session.closed.contains(&base));
+            assert_eq!(with_session, baseline);
+        } else {
+            assert!(with_session.closed.contains(&base), "{os:?}");
+            assert_eq!(with_session.closed, baseline.closed, "{os:?}");
+            assert_eq!(with_session.open, [baseline.open, vec![session.clone()]].concat());
         }
-        for path in [
-            data.clone(),
-            run.clone(),
-            run.join("git.sock"),
-            run.join("workbench.lock"),
-            data.join("workbench.sqlite3"),
-            data.join("worktrees").join("x"),
-            home.join(".nexus").join("pages").join("p.html"),
-            PathBuf::from("/run/user/1000/bus"),
-        ] {
-            assert!(!closed(&path), "{os:?}: {} is closed", path.display());
-        }
-        assert!(
-            !plan
-                .open
-                .iter()
-                .any(|dir| dir.starts_with(&data) || dir.starts_with(&runtime)),
-            "nothing reopens them"
-        );
     }
-    // Without a runtime folder the sockets are in `run` only; Windows has no background service.
-    let mac = plan(Os::Mac, home, Some(&data), &env(&[]), None, false);
-    assert_eq!(mac.closed, [home.join(".nexus")]);
-    assert_eq!(
-        mac.files,
-        [data.join("token"), run.join("service.sock"), run.join("sessions.sock")]
-    );
-    let windows = plan(Os::Windows, home, Some(&data), &vars, None, false);
-    assert!(windows.files.is_empty());
-    assert_eq!(windows.closed, [home.join(".nexus")]);
 }
 
 #[test]
-fn the_runtime_folder_needs_an_absolute_path() {
-    let at = |value: &str| runtime_folder(&env(&[("XDG_RUNTIME_DIR", value)]));
-    assert_eq!(at("/run/user/1"), Some(PathBuf::from("/run/user/1/xyz.nexus.desktop")));
-    assert_eq!(at("run"), None);
-    assert_eq!(runtime_folder(&env(&[])), None);
+fn an_open_folder_whose_link_leaves_its_closed_folder_is_dropped() {
+    let home = Path::new("/home/a");
+    let base = secrets_base(home);
+    let session = base.join("launching");
+    let plan = plan(Os::Linux, home, &env(&[]), None, false, Some(&session));
+    let pages = home.join(".nexus").join("pages");
+    let no_links = |_: &Path| None;
+    assert_eq!(without_escaping_open(&plan, &no_links), (plan.clone(), Vec::new()));
+
+    // `~/.nexus/pages` is a link to the secrets base, or to another session's folder in it.
+    for target in [base.clone(), base.join("other")] {
+        let linked = |path: &Path| (path == pages).then(|| target.clone());
+        let (safe, dropped) = without_escaping_open(&plan, &linked);
+        assert_eq!(dropped, std::slice::from_ref(&pages), "{target:?}");
+        assert!(!safe.open.contains(&pages));
+        assert!(safe.open.contains(&session));
+        assert_eq!(safe.closed, plan.closed);
+    }
+    // A link inside the closed folder that holds another open folder is dropped too.
+    let holder = |path: &Path| (path == pages).then(|| home.join(".nexus"));
+    assert_eq!(without_escaping_open(&plan, &holder).1, std::slice::from_ref(&pages));
+    // The session folder as a link out of the secrets base is dropped. (`secret_files` refuses a linked one.)
+    let moved = |path: &Path| (path == session).then(|| home.join("elsewhere"));
+    assert_eq!(without_escaping_open(&plan, &moved).1, std::slice::from_ref(&session));
 }
 
 #[test]
@@ -161,14 +147,9 @@ fn the_seatbelt_profile_denies_then_allows_again() {
     let allow = profile.find("(allow file-read* file-write*").expect("an allow rule");
     assert!(deny < allow, "the open folders come last, so they win");
     assert!(profile.contains("(subpath \"/Users/a/.nexus\")"));
+    assert!(profile.contains("(deny network-outbound\n  (remote unix-socket (path-literal \"/run/bus\")))"));
     assert!(profile.contains("(subpath \"/Users/a/we\\\"ird\\\\dir\")"), "{profile}");
     assert!(profile.contains("(literal \"/run/bus\")"));
-    let sockets = profile.find("(deny network-outbound").expect("a socket rule");
-    assert!(sockets < allow);
-    assert!(
-        profile.contains("(remote unix-socket (path-literal \"/run/bus\"))"),
-        "{profile}"
-    );
     assert!(profile.contains("(subpath \"/Users/a/.nexus/pages\")"));
     // Balanced parentheses outside strings: sandbox-exec refuses a profile that is not.
     let mut depth = 0i32;
@@ -197,32 +178,46 @@ fn bwrap_hides_what_exists_and_binds_the_open_folders_back() {
             PathBuf::from("/home/a/.config/xyz.nexus.desktop"),
         ],
         open: vec![PathBuf::from("/home/a/.nexus/pages")],
-        files: vec![
-            PathBuf::from("/run/user/1/bus"),
-            PathBuf::from("/run/user/1/missing"),
-            // Inside a closed folder: its tmpfs already hides it.
-            PathBuf::from("/home/a/.nexus/token"),
-        ],
+        files: vec![PathBuf::from("/run/user/1/bus"), PathBuf::from("/run/user/1/missing")],
     };
     let exists = |path: &Path| !path.ends_with("missing") && !path.ends_with("xyz.nexus.desktop");
-    let args = bwrap_args(&plan, &exists);
+    let folders = [
+        "--tmpfs",
+        "/home/a/.nexus",
+        "--ro-bind",
+        "/dev/null",
+        "/run/user/1/bus",
+        "--bind",
+        "/home/a/.nexus/pages",
+        "/home/a/.nexus/pages",
+    ];
+    let own = [
+        "--dev-bind",
+        "/",
+        "/",
+        "--unshare-pid",
+        "--proc",
+        "/proc",
+        "--die-with-parent",
+    ];
     assert_eq!(
-        args,
-        [
-            "--dev-bind",
-            "/",
-            "/",
-            "--die-with-parent",
-            "--tmpfs",
-            "/home/a/.nexus",
-            "--ro-bind",
-            "/dev/null",
-            "/run/user/1/bus",
-            "--bind",
-            "/home/a/.nexus/pages",
-            "/home/a/.nexus/pages",
-        ]
+        bwrap_args(&plan, Processes::Own, &exists),
+        [&own[..], &folders[..]].concat()
     );
+    // Without a process namespace the closed folders still hold.
+    let shared = ["--dev-bind", "/", "/", "--die-with-parent"];
+    assert_eq!(
+        bwrap_args(&plan, Processes::Shared, &exists),
+        [&shared[..], &folders[..]].concat()
+    );
+}
+
+#[test]
+fn own_processes_win_and_shared_is_the_fallback() {
+    let never = || -> bool { panic!("Shared is probed only when Own fails") };
+    assert_eq!(choose(true, never), Some(Processes::Own));
+    assert_eq!(choose(false, || true), Some(Processes::Shared));
+    assert_eq!(choose(false, || false), None);
 }
 
 #[test]
@@ -256,7 +251,7 @@ fn claude_gets_read_denies_merged_into_its_settings() {
         ..Plan::default()
     };
     let mut args = vec!["-p".to_string()];
-    with_claude_denies(&mut args, &plan, home, false);
+    with_claude_denies(&mut args, &plan, home, false, &[]);
     assert_eq!(args[1], "--settings");
     let settings: serde_json::Value = serde_json::from_str(&args[2]).expect("JSON");
     assert_eq!(
@@ -268,7 +263,7 @@ fn claude_gets_read_denies_merged_into_its_settings() {
         "--settings".to_string(),
         r#"{"fastMode":true,"permissions":{"deny":["Bash(rm:*)"]}}"#.to_string(),
     ];
-    with_claude_denies(&mut fast, &plan, home, false);
+    with_claude_denies(&mut fast, &plan, home, false, &[]);
     assert_eq!(fast.len(), 2, "one --settings, not two");
     let settings: serde_json::Value = serde_json::from_str(&fast[1]).expect("JSON");
     assert_eq!(settings["fastMode"], true);
@@ -277,7 +272,7 @@ fn claude_gets_read_denies_merged_into_its_settings() {
         serde_json::json!(["Bash(rm:*)", "Read(~/.nexus/**)", "Read(//opt/sealed/**)"])
     );
     // Again: nothing doubles.
-    with_claude_denies(&mut fast, &plan, home, false);
+    with_claude_denies(&mut fast, &plan, home, false, &[]);
     let again: serde_json::Value = serde_json::from_str(&fast[1]).expect("JSON");
     assert_eq!(again, settings);
 }
@@ -296,7 +291,7 @@ fn claude_code_s_own_sandbox_gets_the_closed_folders() {
         "--settings".to_string(),
         r#"{"sandbox":{"filesystem":{"denyRead":["~/.aws"]}}}"#.to_string(),
     ];
-    with_claude_denies(&mut args, &plan, home, false);
+    with_claude_denies(&mut args, &plan, home, false, &[]);
     let settings: serde_json::Value = serde_json::from_str(&args[1]).expect("JSON");
     assert_eq!(
         settings["sandbox"]["filesystem"]["denyRead"],
@@ -310,9 +305,44 @@ fn claude_code_s_own_sandbox_gets_the_closed_folders() {
     assert!(settings["sandbox"].get("enabled").is_none(), "never turned on by Nexus");
 
     let mut own = vec!["-p".to_string()];
-    with_claude_denies(&mut own, &plan, home, true);
+    with_claude_denies(&mut own, &plan, home, true, &[]);
     let settings: serde_json::Value = serde_json::from_str(&own[2]).expect("JSON");
     assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+}
+
+#[test]
+fn claude_closes_the_secrets_base_only_in_its_shell_sandbox() {
+    let home = Path::new("/home/a");
+    let session = secrets_base(home).join("launching");
+    for os in [Os::Mac, Os::Linux, Os::Windows] {
+        let plan = plan(os, home, &env(&[]), None, false, Some(&session));
+        for own_sandbox in [false, true] {
+            let mut args = Vec::new();
+            with_claude_denies(&mut args, &plan, home, own_sandbox, &[]);
+            let settings: serde_json::Value = serde_json::from_str(&args[1]).expect("JSON");
+            let deny = settings["permissions"]["deny"].as_array().expect("deny rules");
+            assert!(deny.contains(&serde_json::json!("Read(~/.nexus/**)")), "{os:?}");
+            assert!(
+                deny.iter()
+                    .all(|rule| !rule.as_str().unwrap_or("").contains(".nexus-secrets")),
+                "{os:?}: a Read deny would also block the agent's own secret in Bash"
+            );
+            if os == Os::Windows {
+                continue;
+            }
+            let deny_read = settings["sandbox"]["filesystem"]["denyRead"]
+                .as_array()
+                .expect("denyRead");
+            assert!(deny_read.contains(&serde_json::json!("~/.nexus-secrets")), "{os:?}");
+            let allow_read = settings["sandbox"]["filesystem"]["allowRead"]
+                .as_array()
+                .expect("allowRead");
+            assert!(
+                allow_read.contains(&serde_json::json!("~/.nexus-secrets/launching")),
+                "{os:?}"
+            );
+        }
+    }
 }
 
 #[test]

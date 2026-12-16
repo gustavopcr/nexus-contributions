@@ -57,6 +57,9 @@ mod linked_reports;
 pub(crate) use identity::ChildIdentity;
 pub use identity::UnknownThread;
 
+#[path = "store/pushed_branches.rs"]
+mod pushed_branches;
+
 #[path = "store/inbox.rs"]
 mod inbox;
 mod inbox_notes;
@@ -183,6 +186,11 @@ create table if not exists session_start_preferences (
   scope text not null, identity text not null, project_id text not null, preference text not null,
   primary key (scope, identity, project_id)
 );
+-- Where a project's subsessions run, beside its saved preference (`session_choice::place::StartPlace`).
+create table if not exists session_start_places (
+  scope text not null, identity text not null, project_id text not null, place text not null,
+  primary key (scope, identity, project_id)
+);
 create table if not exists session_start_receipts (
   scope text not null, identity text not null, parent_id text not null, request_key text not null,
   primary key (scope, identity, parent_id, request_key)
@@ -230,6 +238,14 @@ create table if not exists linked_reports (
   text text not null
 );
 create index if not exists linked_reports_thread on linked_reports (thread_id, id);
+create table if not exists pushed_branches (
+  thread_id text not null,
+  host text not null,
+  repository text not null,
+  branch text not null,
+  at integer not null,
+  primary key (thread_id, host, repository, branch)
+);
 create table if not exists events (
   thread_id text not null,
   seq integer not null,
@@ -262,7 +278,7 @@ create unique index if not exists threads_name_lower on threads (lower(name)) wh
 const PROJECT_BY_ID: &str =
     "select id, name, path, added_at, orchestration, pinned, archived from projects where id = ?1";
 const PROJECT_BY_PATH: &str = "select id from projects where path = ?1";
-const ARCHIVE_PROJECT_THREADS: &str = "update threads set archived = 1, idle_reaped = 0 where project_id = ?1";
+const ARCHIVE_PROJECT_THREADS: &str = "update threads set archived = 1, idle_reaped = 2 where project_id = ?1";
 /// After `select <columns> from threads`.
 const THREADS_IN_SCOPE: &str = "where scope = ?1 order by updated_at desc";
 /// After `select <columns> from threads`: a session's linked sessions, oldest first.
@@ -735,6 +751,18 @@ pub struct Store {
 }
 
 impl Store {
+    /// Continue ACP's usage indices from the previously recorded turns on this thread.
+    pub(crate) fn subscription_usage_turns(&self, thread: &str) -> Result<u64> {
+        self.db
+            .query_row(
+                "select count(*) from events where thread_id = ?1 and body like '{\"kind\":\"usage\"%'",
+                [thread],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count as u64)
+            .map_err(sql)
+    }
+
     pub fn open(path: &Path) -> Result<Store> {
         // Only the person may read it: it holds whole conversations, project paths and webhook tokens.
         if let Some(dir) = path.parent() {
@@ -788,7 +816,7 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(sql)?;
         db.execute_batch(SCHEMA).map_err(sql)?;
         db.execute_batch(session_sync::SCHEMA).map_err(sql)?;
-        db.execute_batch(custom::SCHEMA).map_err(sql)?;
+        custom::initialize(&db)?;
         db.execute_batch(code_control::SCHEMA).map_err(sql)?;
         code_control::migrate(&db)?;
         db.execute_batch(computer::SCHEMA).map_err(sql)?;
@@ -888,10 +916,31 @@ impl Store {
         db.execute_batch(NAME_INDEX).map_err(sql)?;
         // Older workbenches could archive an idle-reaped session without clearing its mark.
         db.execute(
-            "update threads set idle_reaped = 0 where idle_reaped = 1 and (archived = 1 or halt is not null)",
+            "update threads set idle_reaped = 2 where idle_reaped = 1 and (archived = 1 or halt is not null)",
             [],
         )
         .map_err(sql)?;
+        // Older workbenches wrote 0 for a session they held: hold those once, so a startup never arms them
+        // (`arm_parents_left_with_crew`). The index marks the change as done.
+        let held_before: bool = db
+            .query_row(
+                "select count(*) from sqlite_master where name = 'threads_result_resume_held'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(sql)?
+            > 0;
+        if !held_before {
+            db.execute(
+                "update threads set idle_reaped = 2 where idle_reaped = 0 and known_identity(agent, via)",
+                [],
+            )
+            .map_err(sql)?;
+            db.execute_batch(
+                "create index if not exists threads_result_resume_held on threads (scope) where idle_reaped = 2",
+            )
+            .map_err(sql)?;
+        }
         // Files from before search: the index is made and filled from their logs once, in one go, so a crash midway
         // leaves no half-filled index behind.
         let indexed: bool = db
@@ -1054,6 +1103,9 @@ impl Store {
             .execute("delete from session_start_preferences where project_id = ?1", [id])
             .map_err(sql)?;
         self.db
+            .execute("delete from session_start_places where project_id = ?1", [id])
+            .map_err(sql)?;
+        self.db
             .execute("delete from project_defaults where project_id = ?1", [id])
             .map_err(sql)?;
         self.forget_claude_trust(id)?;
@@ -1103,22 +1155,48 @@ impl Store {
             .map_err(sql)
     }
 
+    /// Counts, or clears, the projects with a saved preference or place of their own.
     pub(crate) fn start_preference_overrides(&self, scope: &str, identity: &str, clear: bool) -> Result<u32> {
         if clear {
-            self.db
-                .execute(
-                    "delete from session_start_preferences where scope=?1 and identity=?2",
-                    params![scope, identity],
-                )
-                .map_err(sql)?;
+            for table in ["session_start_preferences", "session_start_places"] {
+                self.db
+                    .execute(
+                        &format!("delete from {table} where scope=?1 and identity=?2"),
+                        params![scope, identity],
+                    )
+                    .map_err(sql)?;
+            }
         }
         self.db
             .query_row(
-                "select count(*) from session_start_preferences pref
-                 join projects on projects.id = pref.project_id where pref.scope=?1 and pref.identity=?2",
+                "select count(*) from projects where id in (
+                   select project_id from session_start_preferences where scope=?1 and identity=?2
+                   union select project_id from session_start_places where scope=?1 and identity=?2)",
                 params![scope, identity],
                 |row| row.get(0),
             )
+            .map_err(sql)
+    }
+
+    pub(crate) fn start_place(&self, scope: &str, identity: &str, project: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "select place from session_start_places where scope=?1 and identity=?2 and project_id=?3",
+                params![scope, identity, project],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql)
+    }
+
+    pub(crate) fn set_start_place(&self, scope: &str, identity: &str, project: &str, place: &str) -> Result<()> {
+        self.db
+            .execute(
+                "insert into session_start_places (scope, identity, project_id, place) values (?1,?2,?3,?4)
+                 on conflict(scope,identity,project_id) do update set place=excluded.place",
+                params![scope, identity, project, place],
+            )
+            .map(|_| ())
             .map_err(sql)
     }
 
@@ -1383,6 +1461,7 @@ impl Store {
 
     pub fn insert_thread(&self, record: &ThreadRecord) -> Result<()> {
         let s = &record.summary;
+        crate::local_acp::require_builtin(s.agent)?;
         self.db
             .execute(
                 "insert into threads (id, project_id, scope, title, agent, model, permission_mode, via, status, cost_usd,
@@ -1462,7 +1541,7 @@ impl Store {
         let changed = self
             .db
             .execute(
-                "update threads set archived=1, idle_reaped=0, worktree=null, name=null, limit_stop=null, updated_at=?3
+                "update threads set archived=1, idle_reaped=2, worktree=null, name=null, limit_stop=null, updated_at=?3
              where id=?1 and native_id=?2 and known_identity(agent,via) and archived=0 and orchestration=1 and halt is null",
                 params![old.summary.id, old.native_id, handoff_at],
             )
@@ -1531,6 +1610,7 @@ impl Store {
     /// a record read before the person's message cannot move it back. Receipt updates own `delivered_seq`.
     pub fn save_thread(&self, record: &ThreadRecord) -> Result<()> {
         let s = &record.summary;
+        crate::local_acp::require_builtin(s.agent)?;
         let changed=self.db
             .prepare_cached(
                 "update threads set title = ?2, model = ?3, permission_mode = ?4, via = ?5, status = ?6, cost_usd = ?7,
@@ -1542,7 +1622,7 @@ impl Store {
                    settled_at = ?32, settled_by = ?33, keep_listed = ?34, side_chat = ?35, name = ?36, agent = ?37,
                    pull_requests = ?38, fast = ?39,
                    acted_at = nullif(max(coalesce(?40, 0), coalesce(acted_at, 0)), 0), provider = ?41, handoff_from = ?42,
-                   merged_head = ?43, idle_reaped = case when ?13 or ?26 is not null then 0 else idle_reaped end
+                   merged_head = ?43, idle_reaped = case when ?13 or ?26 is not null then 2 else idle_reaped end
                  where id = ?1 and known_identity(agent,via)",
             )
             .map_err(sql)?
@@ -1621,6 +1701,8 @@ impl Store {
         tx.execute("delete from linked_subscriptions where thread_id = ?1", [id])
             .map_err(sql)?;
         tx.execute("delete from linked_reports where thread_id = ?1", [id])
+            .map_err(sql)?;
+        tx.execute("delete from pushed_branches where thread_id = ?1", [id])
             .map_err(sql)?;
         tx.execute("delete from cloud_children where parent_thread_id = ?1", [id])
             .map_err(sql)?;
@@ -1840,7 +1922,7 @@ impl Store {
     pub fn set_halt(&self, id: &str, halt: Option<&str>) -> Result<()> {
         self.db
             .execute(
-                "update threads set halt = ?2, idle_reaped = case when ?2 is null then idle_reaped else 0 end
+                "update threads set halt = ?2, idle_reaped = case when ?2 is null then idle_reaped else 2 end
                  where id = ?1",
                 params![id, halt],
             )
@@ -1854,7 +1936,7 @@ impl Store {
             .execute(
                 "with recursive crew(id) as (select id from threads where id = ?1
              union select t.id from threads t join crew c on t.parent_thread_id = c.id)
-             update threads set halt = case when id = ?1 then 'person' else coalesce(halt, 'parent') end, idle_reaped = 0
+             update threads set halt = case when id = ?1 then 'person' else coalesce(halt, 'parent') end, idle_reaped = 2
              where id in (select id from crew)",
                 [id],
             )
@@ -2248,6 +2330,9 @@ fn open_approvals(db: &Connection, thread_id: &str) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::record as test_record;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::Worktree;
@@ -2408,7 +2493,7 @@ mod tests {
         assert_eq!(store.linked_threads().unwrap_or_else(|e| panic!("{e}")).len(), 1);
     }
 
-    pub(super) fn record(id: &str, scope: &str) -> ThreadRecord {
+    pub(crate) fn record(id: &str, scope: &str) -> ThreadRecord {
         ThreadRecord {
             summary: ThreadSummary {
                 name: None,
@@ -3029,6 +3114,42 @@ mod tests {
         assert!(reader.armed_parents_with_results("scope")?.is_empty());
         store.append("child", 3, &end("watch"))?;
         assert_eq!(reader.armed_parents_with_results("scope")?, ["parent"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_startup_arms_only_parents_nothing_held() -> Result<()> {
+        let store = Store::in_memory()?;
+        for id in ["unset", "held", "halted", "archived", "childless"] {
+            store.insert_thread(&record(id, "scope"))?;
+            if id != "childless" {
+                let mut child = record(&format!("{id}-child"), "scope");
+                child.summary.parent_thread_id = Some(id.into());
+                store.insert_thread(&child)?;
+            }
+        }
+        store.disarm_result_resume("held")?;
+        store.set_halt("halted", Some("person"))?;
+        store
+            .db
+            .execute("update threads set archived = 1 where id = 'archived'", [])
+            .map_err(sql)?;
+        // A failed first launch holds a session that was never armed, and leaves an armed one armed.
+        store.hold_unarmed_result_resume("childless")?;
+        assert_eq!(store.arm_parents_left_with_crew()?, 1);
+        let reader = store.reader();
+        let armed = |id: &str| reader.result_resume_armed(id);
+        assert!(armed("unset")?);
+        for id in ["held", "halted", "archived", "childless"] {
+            assert!(!armed(id)?, "{id}");
+        }
+        store.hold_unarmed_result_resume("unset")?;
+        assert!(armed("unset")?);
+        // Clearing the halt does not arm it: only its next run does.
+        store.set_halt("halted", None)?;
+        assert_eq!(store.arm_parents_left_with_crew()?, 0);
+        assert!(store.arm_result_resume("halted")?);
+        assert!(armed("halted")?);
         Ok(())
     }
 

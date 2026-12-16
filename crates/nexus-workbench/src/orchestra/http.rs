@@ -342,6 +342,12 @@ fn admit(grant: &Grant, message: &Map<String, Value>) -> Result<Option<Flight>, 
     Ok(Some(flight))
 }
 
+fn result_pages_supported(workbench: &Workbench, caller: &str) -> bool {
+    workbench
+        .live(caller)
+        .is_some_and(|live| super::read_session_result::supported(live.agent))
+}
+
 /// Whether the run that authenticated this request is still the session's, with its grant: a stop or the agent's
 /// exit since then clears the grant, and a restart replaces it.
 fn still_granted(workbench: &Workbench, caller: &str, grant: &Grant) -> bool {
@@ -403,6 +409,8 @@ async fn answer(checked: Checked) -> Response<Body> {
                     .live(&caller)
                     .is_some_and(|live| live.state().opencode_mcp_reads == Some(false));
             let instructions = [
+                crate::app_actions::mcp::available(&workbench, &caller, &grant)
+                    .then(crate::app_actions::mcp::instructions),
                 grant.toolsets.crew.then_some(CREW_INSTRUCTIONS),
                 grant.toolsets.report.then_some(REPORT_INSTRUCTIONS),
                 read_hint.then_some(crate::harness::opencode::CHILD_READS_NOTICE),
@@ -432,7 +440,10 @@ async fn answer(checked: Checked) -> Response<Body> {
                     .record(&caller)
                     .ok()
                     .is_some_and(|record| workbench.live_steering(&caller, record.summary.agent));
-            let listed = super::definitions(grant.toolsets, steers_mid_turn, workbench.config().subsession_agents);
+            let mut listed = super::definitions(grant.toolsets, steers_mid_turn, workbench.config().subsession_agents);
+            if !result_pages_supported(&workbench, &caller) {
+                listed.retain(|tool| tool["name"] != tools::READ_SESSION_RESULT);
+            }
             json_response(&rpc_result(&id, json!({ "tools": listed })))
         }
         "tools/call" => {
@@ -466,6 +477,7 @@ async fn answer(checked: Checked) -> Response<Body> {
                 && let Some(result) = super::actions::call(
                     &workbench,
                     &caller,
+                    Some(&grant),
                     name,
                     arguments.and_then(Value::as_object).unwrap_or(&Map::new()),
                 )
@@ -481,6 +493,9 @@ async fn answer(checked: Checked) -> Response<Body> {
                 }
                 return json_response(&rpc_result(&id, result));
             }
+            if name == tools::READ_SESSION_RESULT && !result_pages_supported(&workbench, &caller) {
+                return json_response(&rpc_error(&id, -32602, &format!("Unknown tool: {name}")));
+            }
             if tools::NAMES.contains(&name)
                 && let Some(error) = workbench.crew_launch_refusal(&caller)
             {
@@ -494,6 +509,13 @@ async fn answer(checked: Checked) -> Response<Body> {
             let workbench_timing = workbench.config().orchestra_timing.keep_alive;
             match call {
                 None => json_response(&rpc_error(&id, -32602, &format!("Unknown tool: {name}"))),
+                Some(Call::Now(_))
+                    if matches!(name, tools::CHECK_USAGE | tools::READ_SESSION_RESULT)
+                        && (!still_granted(&workbench, &caller, &grant)
+                            || grant.choice_identity != workbench.inner.host.session_choice_identity()) =>
+                {
+                    refuse(StatusCode::UNAUTHORIZED, "Unauthorized.")
+                }
                 Some(Call::Now(result)) => json_response(&rpc_result(&id, result)),
                 Some(Call::Wait(_)) if !still_granted(&workbench, &caller, &grant) => {
                     refuse(StatusCode::UNAUTHORIZED, "Unauthorized.")

@@ -169,7 +169,8 @@ It is on by default, as in the desktop, and `NEXUS_SESSION_SYNC=0` turns it off.
 The managed `AllowLocalCache`, the content policy and the trust checks still apply.
 Under Gateway's device trust, `nexus auth login` registers the computer, as the desktop does after a sign-in.
 A run that finds no key registers it too.
-Under approvals, `nexus devices pair` makes the computer a trusted device, as before.
+Under approvals, `nexus auth login` registers the person's first device (no trusted or revoked device yet), which
+Gateway trusts at once, as the desktop does after a sign-in. Any other computer runs `nexus devices pair`, as before.
 The CLI follows the same trust pin as the desktop (`KeyStore::settle_trust`).
 A CLI opts in to Gateway's trust with `nexus devices trust gateway`, a new one too.
 Session sync and Phone control need a person's sign-in: an API key's sign-in cannot use them.
@@ -263,6 +264,11 @@ Remote deletion must remove the locked keys as well as the thread.
 Deletion does not require a successful content-policy lookup.
 Deletion can wait for the current thread's bounded requests.
 Integrating hosts must show progress while deletion awaits its lock.
+
+Antigravity, OpenCode and Grok use the same event log and sealing as Claude Code, Codex and Nexus.
+When the organization's policy is `NeverLeaves`, sync sends metadata without sealed content.
+An older Gateway can refuse an ACP agent id.
+The client keeps the binding and local events, and tries the upload again after restart.
 
 ## Limits and validation
 
