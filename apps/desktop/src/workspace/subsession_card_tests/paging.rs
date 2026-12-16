@@ -7,7 +7,8 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-type Pending = Arc<Mutex<VecDeque<(Request, oneshot::Sender<Result<Value, String>>)>>>;
+type PendingReply = (Request, oneshot::Sender<Result<Value, String>>);
+type Pending = Arc<Mutex<VecDeque<PendingReply>>>;
 
 fn install(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (tempfile::TempDir, Pending) {
     let dir = tempfile::tempdir().unwrap();
@@ -40,14 +41,19 @@ fn install(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> (tempfi
 }
 
 fn answer(pending: &Pending, reply: Result<Reply, String>, cx: &mut VisualTestContext) -> Request {
-    let (request, send) = pending.lock().unwrap().pop_front().expect("one pending request");
+    let awaiting = pending.lock().unwrap().pop_front().expect("one pending request");
+    let request = deliver(awaiting, reply, cx);
+    assert!(pending.lock().unwrap().is_empty());
+    assert_eq!(request.thread_id, PARENT);
+    assert_eq!(request.child_id, "t_tax");
+    request
+}
+
+fn deliver((request, send): PendingReply, reply: Result<Reply, String>, cx: &mut VisualTestContext) -> Request {
     send.send(reply.map(|reply| serde_json::to_value(reply).unwrap()))
         .unwrap();
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(pending.lock().unwrap().is_empty());
-    assert_eq!(request.thread_id, PARENT);
-    assert_eq!(request.child_id, "t_tax");
     request
 }
 
@@ -143,4 +149,45 @@ fn a_late_snapshot_cannot_replace_an_open_cards_newer_result(cx: &mut TestAppCon
     click(cx, "load-full-session-result");
     let request = answer(&pending, Ok(Ok(Answer::Body(Body::new(second).unwrap()))), cx);
     assert_eq!(i64::from(request.turn_end_seq), 8);
+}
+
+#[gpui_kit::test]
+fn the_latest_copy_wins_when_earlier_confirmations_arrive_later(cx: &mut TestAppContext) {
+    let first = raw("First result");
+    let latest = raw("Newer copy");
+    let preview = raw("Preview copy");
+    let (workspace, cx) = open(
+        cx,
+        vec![results(&[
+            result_frame(&first, 7, true),
+            result_frame(&latest, 8, true),
+            result_frame(&preview, 9, false),
+        ])],
+    );
+    let (_dir, pending) = install(&workspace, cx);
+    click(cx, "session-result-1-0");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(first).unwrap()))), cx);
+    click(cx, "session-result-1-1");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(latest.clone()).unwrap()))), cx);
+    click(cx, "session-result-1-2");
+
+    let first_copy = "session-result-1-0-body-copy";
+    click(cx, first_copy);
+    click(cx, "session-result-1-1-body-copy");
+    let (earlier, later) = {
+        let mut queue = pending.lock().unwrap();
+        (queue.pop_front().unwrap(), queue.pop_front().unwrap())
+    };
+    assert_eq!(i64::from(deliver(later, Ok(Ok(Answer::Confirmed)), cx).turn_end_seq), 8);
+    assert_clipboard(cx, &latest);
+    assert_eq!(
+        i64::from(deliver(earlier, Ok(Ok(Answer::Confirmed)), cx).turn_end_seq),
+        7
+    );
+    assert_clipboard(cx, &latest);
+
+    click(cx, first_copy);
+    click(cx, "session-result-1-2-body-copy");
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, &preview_of(&preview));
 }

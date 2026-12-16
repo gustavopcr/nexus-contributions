@@ -265,6 +265,7 @@ fn read(
     }
     view.list.remeasure_items(ix..ix + 1);
     cx.notify();
+    let copy = expected.map(|_| super::transcript_clipboard::Intent::begin(cx));
     let request = Request {
         thread_id: parent.to_string(),
         child_id: result.session_id.clone(),
@@ -319,8 +320,9 @@ fn read(
                 };
                 if let Some(text) = view.result_bodies.finish_copy(&place, &current, outcome.map(|_| ()))
                     && open
+                    && let Some(copy) = copy
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    copy.finish(text, cx);
                 }
             } else {
                 let loaded = outcome.and_then(|body| body.ok_or(Failure::Unavailable));

@@ -403,6 +403,7 @@ mod title_bar;
 use crate::ui::title_fade;
 mod tool_body;
 mod transcript;
+mod transcript_clipboard;
 mod update_restart;
 mod update_toast;
 mod uploads;
@@ -3315,6 +3316,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .relative()
             .track_focus(&self.focus)
+            .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| transcript_clipboard::cancel(cx))
             .on_action(cx.listener(Self::on_new_chat))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_find_chat))

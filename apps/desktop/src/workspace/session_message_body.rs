@@ -34,7 +34,7 @@ pub(super) fn render_labelled(
 ) -> Stateful<Div> {
     let text = SharedString::from(raw.to_owned());
     render_with_copy(id, text.clone(), palette, label, move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        super::transcript_clipboard::write(text.to_string(), cx);
     })
 }
 
