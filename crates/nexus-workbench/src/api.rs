@@ -302,7 +302,7 @@ pub const COMMANDS: &[&str] = &[
     "wb_thread_events",
     "wb_thread_stream",
     "wb_thread_page",
-    crate::session_results::pages::CALL,
+    crate::session_results::snapshot::CALL,
     "wb_search",
     "wb_send",
     "wb_attachment_chunk",
@@ -1339,8 +1339,8 @@ impl Api {
                 let a: EventsArgs = args_of(name, args)?;
                 json(self.thread_events(a.thread_id, a.after_seq).await)
             }
-            crate::session_results::pages::CALL => {
-                let request: crate::session_results::pages::Request = args_of(name, args)?;
+            crate::session_results::snapshot::CALL => {
+                let request: crate::session_results::snapshot::Request = args_of(name, args)?;
                 let workbench = self.wb.clone();
                 blocking(move || json(Ok(request.read(&workbench)))).await
             }

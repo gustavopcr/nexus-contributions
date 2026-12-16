@@ -43,12 +43,7 @@ impl From<ResultTurnEnd> for i64 {
 pub struct SessionResultPage {
     pub text: String,
     /// Byte offset for the next page. None at the end of the stored answer.
-    #[serde(deserialize_with = "deserialize_offset")]
     pub next_offset: Option<usize>,
-}
-
-fn deserialize_offset<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<usize>, D::Error> {
-    serde::Deserialize::deserialize(value)
 }
 
 fn retrieval_marker(access: ResultPageAccess) -> String {
@@ -141,6 +136,30 @@ impl Workbench {
         turn_end_seq: i64,
         offset: usize,
     ) -> Result<SessionResultPage, OrchError> {
+        let text = self.verified_session_result(parent_id, child_id, turn_end_seq)?;
+        if offset > text.len() {
+            return refuse(OrchCode::BadInput, "The byte offset is past the end of the answer.");
+        }
+        if !text.is_char_boundary(offset) {
+            return refuse(
+                OrchCode::BadInput,
+                "Use a byte offset on a UTF-8 character boundary in the answer.",
+            );
+        }
+        let end = text.floor_char_boundary(offset.saturating_add(MAX_RESULT_PAGE_BYTES).min(text.len()));
+        Ok(SessionResultPage {
+            text: text[offset..end].to_owned(),
+            next_offset: (end < text.len()).then_some(end),
+        })
+    }
+
+    /// Checks the original child turn and the parent's receipt before returning the stored answer.
+    pub(crate) fn verified_session_result(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_end_seq: i64,
+    ) -> Result<String, OrchError> {
         let Some(parent) = self
             .reader()
             .thread(parent_id)?
@@ -238,20 +257,7 @@ impl Workbench {
             }
         }
 
-        if offset > text.len() {
-            return refuse(OrchCode::BadInput, "The byte offset is past the end of the answer.");
-        }
-        if !text.is_char_boundary(offset) {
-            return refuse(
-                OrchCode::BadInput,
-                "Use a byte offset on a UTF-8 character boundary in the answer.",
-            );
-        }
-        let end = text.floor_char_boundary(offset.saturating_add(MAX_RESULT_PAGE_BYTES).min(text.len()));
-        Ok(SessionResultPage {
-            text: text[offset..end].to_owned(),
-            next_offset: (end < text.len()).then_some(end),
-        })
+        Ok(text)
     }
 
     /// A frame proves delivery, but first results and subscriptions can include a person's turn.

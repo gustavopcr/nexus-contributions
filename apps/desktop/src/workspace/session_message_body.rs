@@ -23,7 +23,19 @@ pub(super) fn with_entrance<E: IntoElement, A: IntoElement>(
 }
 
 pub(super) fn render(id: impl Into<SharedString>, raw: &str, palette: Palette) -> Stateful<Div> {
-    render_with_copy(id, raw.to_owned().into(), palette, tr("Copy"), None)
+    render_labelled(id, raw, palette, tr("Copy"))
+}
+
+pub(super) fn render_labelled(
+    id: impl Into<SharedString>,
+    raw: &str,
+    palette: Palette,
+    label: SharedString,
+) -> Stateful<Div> {
+    let text = SharedString::from(raw.to_owned());
+    render_with_copy(id, text.clone(), palette, label, move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+    })
 }
 
 pub(super) fn render_with_copy(
@@ -31,7 +43,7 @@ pub(super) fn render_with_copy(
     raw: SharedString,
     palette: Palette,
     label: SharedString,
-    current: Option<nexus_desktop_code_view::result_pages::Current>,
+    copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let id = id.into();
     let copy_id = format!("{id}-copy");
@@ -47,11 +59,9 @@ pub(super) fn render_with_copy(
                 .self_end()
                 .role(Role::Button)
                 .debug_selector(move || copy_id)
-                .on_click(move |_, _, cx| {
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
-                    if current.as_ref().is_none_or(|current| current()) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(raw.to_string()));
-                    }
+                    copy(event, window, cx);
                 }),
         )
         .child(

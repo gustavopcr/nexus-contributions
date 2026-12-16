@@ -81,6 +81,7 @@ pub(in crate::workspace) fn render(
 fn head(card: &Card, ix: usize, child: &str, palette: Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
     let toggle = child.to_string();
     let selector = format!("subsession-card-head-{child}");
+    let shows_result = !matches!(card.state, CardState::Running | CardState::Needs);
     h_flex()
         .id(("subsession-card-head", ix))
         .debug_selector(move || selector)
@@ -155,10 +156,20 @@ fn head(card: &Card, ix: usize, child: &str, palette: Palette, cx: &mut Context<
             palette.icon,
         ))
         .on_click(cx.listener(move |this, _, _, cx| {
-            if let View::Code(view) = &mut this.view {
-                view.subsessions.toggle(&toggle);
-                view.list.remeasure_items(ix..ix + 1);
-                cx.notify();
+            let View::Code(view) = &mut this.view else { return };
+            view.subsessions.toggle(&toggle);
+            view.list.remeasure_items(ix..ix + 1);
+            cx.notify();
+            if shows_result
+                && view.subsessions.is_open(&toggle)
+                && let Some(result) = view.subsessions.results.get(&toggle).cloned()
+            {
+                super::super::session_result_body::opened(
+                    this,
+                    nexus_desktop_code_view::result_bodies::Place::Card(toggle.clone()),
+                    result,
+                    cx,
+                );
             }
         }))
 }
@@ -266,13 +277,13 @@ fn finished(
     palette: Palette,
     cx: &mut Context<Workspace>,
 ) -> Vec<AnyElement> {
-    use super::super::session_result_pages;
-    use nexus_desktop_code_view::result_pages::Place;
+    use super::super::session_result_body;
+    use nexus_desktop_code_view::result_bodies::Place;
 
     let mut parts = Vec::new();
     let place = Place::Card(child.to_string());
     if let Some(result) = result.filter(|result| !result.text.is_empty()) {
-        let text = session_result_pages::render(
+        let text = session_result_body::render(
             ws,
             place.clone(),
             format!("subsession-result-{child}"),
@@ -287,7 +298,7 @@ fn finished(
             |body, id| crate::motion::arrive(body, id, 4.),
         ));
     }
-    let body_tests = result.and_then(|result| session_result_pages::body_tests(ws, &place, result));
+    let body_tests = result.and_then(|result| session_result_body::body_tests(ws, &place, result));
     let tests = card.tests.as_ref().filter(|tests| Some(*tests) != body_tests.as_ref());
     if card.branch.is_some() || card.changes.is_some() || tests.is_some() {
         parts.push(

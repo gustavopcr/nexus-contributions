@@ -192,6 +192,8 @@ impl Workspace {
         let group = format!("session-result-{seq}-{child}");
         let id = |part| SharedString::from(format!("{group}-{part}"));
         let shown = matches!(&self.view, View::Code(view) if view.hovered_result == Some((seq, child)));
+        let pageable = (result.availability == nexus_workbench::session_results::ResultAvailability::Pageable)
+            .then(|| result.clone());
         // Open fades in and out on the same motion as a single message's actions.
         let head = fold_head(group.clone(), Some(open), palette)
             .child(status_mark(result.status, palette))
@@ -218,7 +220,22 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_message(ix, seq, Some(child), cx)));
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_message(ix, seq, Some(child), cx);
+                if let Some(result) = &pageable
+                    && matches!(&this.view, View::Code(view) if view.messages_turned.contains(&(seq, Some(child))))
+                {
+                    super::session_result_body::opened(
+                        this,
+                        nexus_desktop_code_view::result_bodies::Place::Frame {
+                            message: seq,
+                            index: child,
+                        },
+                        result.clone(),
+                        cx,
+                    );
+                }
+            }));
         let preview = (!open).then(|| {
             rail(palette)
                 .child(
@@ -232,9 +249,9 @@ impl Workspace {
         let full = open.then(|| {
             rail(palette)
                 .pt(px(4.))
-                .child(super::session_result_pages::render(
+                .child(super::session_result_body::render(
                     self,
-                    nexus_desktop_code_view::result_pages::Place::Frame {
+                    nexus_desktop_code_view::result_bodies::Place::Frame {
                         message: seq,
                         index: child,
                     },

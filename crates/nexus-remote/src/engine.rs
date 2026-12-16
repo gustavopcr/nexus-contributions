@@ -959,9 +959,13 @@ impl Engine {
         }
     }
 
-    /// Read a page on the original store, while the caller's source is current.
-    pub async fn result_page(&self, args: Value, valid: &(dyn Fn() -> bool + Send + Sync)) -> Result<Value, String> {
-        let name = nexus_workbench::session_results::pages::CALL;
+    /// Read a result on the original store, while the caller's source is current.
+    pub async fn result_snapshot(
+        &self,
+        args: Value,
+        valid: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Value, String> {
+        let name = nexus_workbench::session_results::snapshot::CALL;
         if !valid() {
             return Err("The result's original source is unavailable.".into());
         }

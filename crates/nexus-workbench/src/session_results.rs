@@ -11,7 +11,7 @@ use crate::event::SessionAgent;
 use crate::linked::results::{RESULTS_HEADER, ResultStatus, ResultTurnEnd, preview_prefix};
 use crate::turn_files::FileStatus;
 
-pub mod pages;
+pub mod snapshot;
 
 #[cfg(test)]
 mod tests;
@@ -100,6 +100,11 @@ impl ReadResult {
             ResultAvailability::Truncated | ResultAvailability::Pageable => true,
             ResultAvailability::Unknown => !self.report && preview_prefix(&self.text).is_some(),
         }
+    }
+
+    /// The saved text of a preview, without its generated retrieval instruction.
+    pub fn preview_text(&self) -> &str {
+        preview_prefix(&self.text).unwrap_or(&self.text)
     }
 
     /// How its status reads on its card.
