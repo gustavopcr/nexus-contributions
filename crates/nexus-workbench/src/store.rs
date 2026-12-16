@@ -2354,29 +2354,31 @@ mod tests {
     use crate::event::Worktree;
 
     #[test]
-    fn a_result_proof_reads_one_revision_while_the_parent_appends_and_rewinds() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::open(&temp.path().join("snapshot.sqlite3")).unwrap();
-        let project = store.add_project(temp.path(), 1).unwrap();
+    fn a_result_proof_reads_one_revision_while_the_parent_appends_and_rewinds()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(&temp.path().join("snapshot.sqlite3"))?;
+        let project = store.add_project(temp.path(), 1)?;
         let mut parent = record("parent", "scope");
         parent.summary.project_id = project.id;
-        store.insert_thread(&parent).unwrap();
+        store.insert_thread(&parent)?;
         let first = WbEvent::Read { seq: 1 };
-        store.append("parent", 1, &first).unwrap();
+        store.append("parent", 1, &first)?;
         let reader = store.reader();
-        let proof = reader.read_snapshot().unwrap();
-        assert_eq!(proof.latest_event_seq("parent").unwrap(), 1);
-        store.append("parent", 2, &WbEvent::Read { seq: 2 }).unwrap();
-        assert_eq!(proof.events_after("parent", 0).unwrap().len(), 1);
-        assert_eq!(reader.events_after("parent", 0).unwrap().len(), 2);
+        let proof = reader.read_snapshot()?;
+        assert_eq!(proof.latest_event_seq("parent")?, 1);
+        store.append("parent", 2, &WbEvent::Read { seq: 2 })?;
+        assert_eq!(proof.events_after("parent", 0)?.len(), 1);
+        assert_eq!(reader.events_after("parent", 0)?.len(), 2);
         let rewind = WbEvent::Rewind {
             before: 1,
             cursor: None,
         };
-        store.append("parent", 3, &rewind).unwrap();
-        assert_eq!(proof.events_after("parent", 0).unwrap()[0].event, first);
-        let fresh = reader.read_snapshot().unwrap();
-        assert_eq!(fresh.events_after("parent", 0).unwrap()[2].event, rewind);
+        store.append("parent", 3, &rewind)?;
+        assert_eq!(proof.events_after("parent", 0)?[0].event, first);
+        let fresh = reader.read_snapshot()?;
+        assert_eq!(fresh.events_after("parent", 0)?[2].event, rewind);
+        Ok(())
     }
 
     #[test]

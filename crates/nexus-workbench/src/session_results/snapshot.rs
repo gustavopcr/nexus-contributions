@@ -149,19 +149,19 @@ mod tests {
         let mut text = "é\0".repeat(MAX_RESULT_BYTES / 3);
         text.extend(std::iter::repeat_n('\0', MAX_RESULT_BYTES % 3));
         assert_eq!(text.len(), MAX_RESULT_BYTES);
-        let body = Body::new(text.clone()).unwrap();
+        let body = Body::new(text.clone()).expect("exactly the byte limit");
         let complete: Reply = Ok(Answer::Body(body));
         let wire = crate::api::Reply {
             id: u64::MAX,
-            answer: crate::api::Answer::Ok(serde_json::to_value(complete).unwrap()),
+            answer: crate::api::Answer::Ok(serde_json::to_value(complete).expect("encoded result")),
         };
-        let payload = serde_json::to_vec(&wire).unwrap();
+        let payload = serde_json::to_vec(&wire).expect("serialized reply");
         assert!(payload.len() < 16 * 1024 * 1024);
-        let decoded: crate::api::Reply = serde_json::from_slice(&payload).unwrap();
+        let decoded: crate::api::Reply = serde_json::from_slice(&payload).expect("parsed reply");
         let crate::api::Answer::Ok(value) = decoded.answer else {
             panic!("expected a successful reply")
         };
-        let Ok(Answer::Body(body)) = serde_json::from_value::<Reply>(value).unwrap() else {
+        let Ok(Answer::Body(body)) = serde_json::from_value::<Reply>(value).expect("parsed result") else {
             panic!("expected body")
         };
         assert_eq!(body.text, text);
@@ -173,7 +173,7 @@ mod tests {
     fn rejects_a_base64_reply_whose_padding_would_exceed_the_decoded_limit() {
         let encoded = "A".repeat(MAX_ENCODED_BYTES);
         let value = serde_json::json!({ "text": encoded, "digest": digest("") });
-        let error = serde_json::from_value::<Body>(value).unwrap_err();
+        let error = serde_json::from_value::<Body>(value).expect_err("one byte over the limit");
         assert!(error.to_string().contains("exceeds its byte limit"));
     }
 }

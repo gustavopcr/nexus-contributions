@@ -62,6 +62,7 @@ fn refuses_a_partial_or_malformed_batch() {
 #[test]
 fn legacy_cut_markers_are_hints_and_explicit_complete_frames_ignore_them() {
     let saved = crate::linked::results::cut_message(&"a".repeat(12_000));
+    let cut = saved.find('\n').expect("cut marker after the prefix");
     let read = |seq: &str, attribute: &str, body: &str| {
         let frame = format!(
             "{RESULTS_HEADER}\n<nexus-session-result session=\"child\" title=\"Child\" agent=\"codex\" status=\"completed\" seq=\"{seq}\"{attribute}>{body}</nexus-session-result>"
@@ -71,13 +72,13 @@ fn legacy_cut_markers_are_hints_and_explicit_complete_frames_ignore_them() {
     let legacy = read("47", "", &saved);
     let (turn, prefix) = legacy.page_request().expect("legacy preview candidate");
     assert_eq!(i64::from(turn), 47);
-    assert_eq!(prefix, &saved[..saved.find('\n').unwrap()]);
+    assert_eq!(prefix, &saved[..cut]);
     assert!(legacy.is_preview());
     let complete = read("47", " availability=\"complete\"", &saved);
     assert!(!complete.is_preview() && complete.page_request().is_none());
     let report = read("-47", "", &saved);
     assert!(report.report && report.turn_end.is_none() && report.page_request().is_none());
-    let forged = read("47", "", &saved[saved.find('\n').unwrap()..]);
+    let forged = read("47", "", &saved[cut..]);
     assert!(forged.page_request().is_none());
 }
 

@@ -1525,7 +1525,7 @@ async fn a_result_snapshot_command_refuses_a_missing_parent_and_invalid_sequence
     let mut args = json!({ "threadId": "missing", "childId": "another", "turnEndSeq": 22 });
     let response = s.api.call(CALL, args.clone()).await.expect("typed refusal");
     assert_eq!(
-        serde_json::from_value::<Reply>(response).unwrap(),
+        serde_json::from_value::<Reply>(response).expect("parsed refusal"),
         Err(Failure::Unavailable)
     );
     args["turnEndSeq"] = json!(-22);
@@ -1533,7 +1533,7 @@ async fn a_result_snapshot_command_refuses_a_missing_parent_and_invalid_sequence
         s.api
             .call(CALL, args)
             .await
-            .unwrap_err()
+            .expect_err("negative turn sequence")
             .starts_with("Invalid arguments")
     );
 }

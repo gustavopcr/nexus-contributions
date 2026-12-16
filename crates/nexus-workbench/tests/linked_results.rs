@@ -805,12 +805,12 @@ async fn a_long_last_message_is_cut_at_8_kib() {
     };
     let snapshot = async |request: &Request| {
         let value = api
-            .call(snapshot::CALL, serde_json::to_value(request).unwrap())
+            .call(snapshot::CALL, serde_json::to_value(request).expect("encoded request"))
             .await
-            .unwrap();
-        serde_json::from_value::<Reply>(value).unwrap()
+            .expect("snapshot command replied");
+        serde_json::from_value::<Reply>(value).expect("parsed snapshot reply")
     };
-    let Answer::Body(body) = snapshot(&request).await.unwrap() else {
+    let Answer::Body(body) = snapshot(&request).await.expect("authorized result") else {
         panic!("expected a complete answer")
     };
     assert_eq!(body.text, expected);
