@@ -8,7 +8,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(test))]
+use std::time::Instant;
+// The deadline and the async sleeper must share the paused clock in tests.
+#[cfg(test)]
+use tokio::time::Instant;
 
 /// The longest a client holds its calls for one answer: Gateway's window is a minute.
 pub(crate) const MAX_HOLD: Duration = Duration::from_secs(60);
@@ -96,7 +101,7 @@ impl Hold {
 
     /// Wait out the hold, if one stands.
     pub(crate) async fn wait(&self) {
-        if let Some(left) = self.left() {
+        while let Some(left) = self.left() {
             tokio::time::sleep(left).await;
         }
     }
@@ -105,3 +110,6 @@ impl Hold {
 #[cfg(test)]
 #[path = "rate_limit_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "blocking"))]
+pub(crate) use tests::blocking::sleep_for_hold;

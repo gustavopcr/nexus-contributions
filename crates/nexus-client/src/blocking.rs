@@ -2,6 +2,8 @@
 //! decoding as the async [`crate::Client`], on reqwest's blocking client.
 
 use std::io::Read;
+#[cfg(not(test))]
+use std::thread::sleep as sleep_for_hold;
 
 use reqwest::blocking::{Client as Http, Response};
 use reqwest::{Method, StatusCode};
@@ -10,6 +12,8 @@ use serde_json::Value;
 use crate::client::{ClientOptions, attempts, is_read, retry_answer, retry_delay, retry_transport};
 use crate::error::{Error, Result, Transport, failed_answer, failed_answer_after, parse_answer, transport};
 use crate::etag::{Etags, needs_if_match, read_path};
+#[cfg(test)]
+use crate::rate_limit::sleep_for_hold;
 use crate::rate_limit::{Hold, LIMITED_RETRIES};
 use crate::sse::{ChatOutcome, ChatStream, Decoder};
 
@@ -159,8 +163,8 @@ impl Client {
         let mut attempt = 0;
         let mut limited = 0;
         loop {
-            if let Some(left) = self.hold.left() {
-                std::thread::sleep(left);
+            while let Some(left) = self.hold.left() {
+                sleep_for_hold(left);
             }
             let mut request = self.request(&method, path, body, key.as_deref());
             if let Some(etag) = &if_match {
