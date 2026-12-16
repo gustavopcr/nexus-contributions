@@ -13,6 +13,8 @@ mod model_alias;
 mod read_session_result;
 #[path = "orchestra/session_choice.rs"]
 mod session_choice;
+#[path = "orchestra/session_place.rs"]
+mod session_place;
 use crate::support;
 
 #[cfg(unix)]
@@ -756,6 +758,7 @@ async fn assert_app_tools(s: &Setup, case: &str, crew: bool, report: bool) {
     let mut expected: Vec<_> = names
         .iter()
         .filter(|name| !nexus_workbench::orchestra::tools::ASKS.contains(name))
+        .filter(|name| !matches!(**name, "terminal_run" | "terminal_open" | "terminal_input"))
         .map(|name| format!("mcp__nexus_app__{name}"))
         .collect();
     let mut allowed: Vec<_> = launch

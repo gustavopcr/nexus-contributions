@@ -236,6 +236,8 @@ pub const COMMANDS: &[&str] = &[
     "wb_session_start_overrides",
     "wb_project_orchestration_set",
     "wb_session_start_preference_set",
+    "wb_session_start_place",
+    "wb_session_start_place_set",
     "wb_session_start_answer",
     "wb_app_action_undo",
     "wb_app_action_answer",
@@ -1396,6 +1398,20 @@ impl Api {
                 let a: Args = args_of(name, args)?;
                 json(self.wb.set_session_start_preference(&a.project_id, a.preference))
             }
+            "wb_session_start_place" => {
+                let a: ProjectArg = args_of(name, args)?;
+                json(self.wb.session_start_place(&a.project_id))
+            }
+            "wb_session_start_place_set" => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Args {
+                    project_id: String,
+                    place: crate::session_choice::StartPlace,
+                }
+                let a: Args = args_of(name, args)?;
+                json(self.wb.set_session_start_place(&a.project_id, a.place))
+            }
             "wb_session_start_answer" => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -1405,12 +1421,22 @@ impl Api {
                     choice: crate::session_choice::Preference,
                     #[serde(default)]
                     remember: bool,
+                    /// The place picked on the card: `local` or `cloud`.
+                    #[serde(default)]
+                    location: Option<crate::linked::cloud::Location>,
+                    /// The place saved with `remember`.
+                    #[serde(default)]
+                    place: Option<crate::session_choice::StartPlace>,
                 }
                 let a: Args = args_of(name, args)?;
-                json(
-                    self.wb
-                        .answer_session_start(&a.thread_id, &a.request_id, a.choice, a.remember),
-                )
+                json(self.wb.answer_session_start_at(
+                    &a.thread_id,
+                    &a.request_id,
+                    a.choice,
+                    a.remember,
+                    a.location,
+                    a.place,
+                ))
             }
             "wb_app_action_undo" => {
                 #[derive(Deserialize)]
@@ -2820,8 +2846,22 @@ impl Api {
 
     /// Rewrites a queued message before the agent reads it.
     pub async fn queue_edit(&self, thread_id: String, seq: i64, text: String) -> Result<()> {
-        let wb = self.wb.clone();
-        blocking(move || wb.queue_edit(&thread_id, seq, &text)).await
+        self.queue_edit_attached(thread_id, seq, text, Vec::new(), Vec::new())
+            .await
+    }
+
+    /// Local Desktop rewrite, including attachments already uploaded for this session.
+    pub async fn queue_edit_attached(
+        &self,
+        thread_id: String,
+        seq: i64,
+        text: String,
+        images: Vec<Image>,
+        files: Vec<FileInput>,
+    ) -> Result<()> {
+        let authority = crate::app_actions::mcp::direct_input();
+        self.queue_edit_input(thread_id, seq, text, images, files, authority)
+            .await
     }
 
     /// [`Api::queue_edit`] with what the rewrite added: `images` join the message's own, and `files` are saved on this
@@ -2834,12 +2874,24 @@ impl Api {
         images: Vec<Image>,
         files: Vec<FileInput>,
     ) -> Result<()> {
+        self.queue_edit_input(thread_id, seq, text, images, files, None).await
+    }
+
+    async fn queue_edit_input(
+        &self,
+        thread_id: String,
+        seq: i64,
+        text: String,
+        images: Vec<Image>,
+        files: Vec<FileInput>,
+        authority: Option<String>,
+    ) -> Result<()> {
         if !files.is_empty() && self.wb.record(&thread_id)?.summary.provider.is_some() {
             return Err("This computer cannot save shared files for a local provider session.".into());
         }
         let (text, _) = self.prepare_files(&thread_id, &text, files).await?;
         let wb = self.wb.clone();
-        blocking(move || wb.queue_edit_adding(&thread_id, seq, &text, images)).await
+        blocking(move || wb.queue_edit_as(&thread_id, seq, &text, "", images, authority)).await
     }
 
     /// Moves a queued message just before the queued message `before`, or last when `before` is None.

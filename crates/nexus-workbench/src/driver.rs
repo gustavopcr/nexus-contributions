@@ -127,7 +127,7 @@ fn builtin_tool_names() -> impl Iterator<Item = &'static str> {
     tool_names()
         .iter()
         .map(String::as_str)
-        .chain([ASK_TOOL_NAME, SECRET_TOOL_NAME])
+        .chain([ASK_TOOL_NAME, SECRET_TOOL_NAME, crate::app_tools::RELEASE_TOOL_NAME])
         .chain(PULL_WATCH_TOOL_NAMES)
         .chain(nexus_agent_memory::tools::NAMES)
 }
@@ -265,6 +265,8 @@ pub enum Say {
         text: String,
         images: Vec<Image>,
         person: bool,
+        /// Desktop settings authority attached to this exact message by Workbench.
+        mcp_setup: Option<String>,
     },
     /// A linked session's message or inbox nudge. Its refusal leaves the message in the inbox.
     LinkedSteer {
@@ -325,14 +327,15 @@ pub enum Say {
 /// Who supplied the input that must run in a reserved turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueuedTurn {
-    Person,
+    /// A person's input already queued in the driver, with its own Desktop authority.
+    DriverInput(Option<String>),
     Notice(String),
 }
 
 impl QueuedTurn {
-    pub(crate) fn steer(person: bool, text: &str) -> Self {
+    pub(crate) fn steer(person: bool, text: &str, mcp_setup: Option<String>) -> Self {
         if person {
-            Self::Person
+            Self::DriverInput(mcp_setup)
         } else {
             Self::Notice(text.into())
         }
@@ -460,6 +463,11 @@ pub trait Protocol: Send {
     fn require_launch_model(&mut self, _model: &str) {}
     /// What starts the conversation, before any message.
     fn open(&mut self) -> Vec<Out>;
+    /// This protocol can run a steer as a new prompt without reserving its own turn.
+    fn can_run_unreserved_steer(&self) -> bool {
+        false
+    }
+
     fn say(&mut self, say: Say) -> Vec<Out>;
     /// One line of the agent's stdout.
     fn read(&mut self, line: &str) -> Vec<Out>;
@@ -618,14 +626,8 @@ pub fn fast_allowed(agent: SessionAgent, via: Via) -> bool {
     }
 }
 
-/// Whether the workbench answers an ask about `tool` without the person. It answers only Nexus's own agent's
-/// permission asks, in Auto or Full access ([`PermissionMode::allows_unasked`]), as its harness says
-/// ([`crate::harness::Harness::answers_asks`]).
-///
-/// A coding agent ([`SessionAgent::coding`]) maps each mode to its own setting. Claude Code takes `--permission-mode`.
-/// Codex takes `approvalPolicy` and `approvalsReviewer`. Antigravity takes `toolPermission`. That setting decides what
-/// runs without asking. So an ask that still comes is for the person.
-///
+/// Whether the workbench answers an ask about `tool` without the person.
+/// Nexus answers its own agent's permission asks in Auto and Full access.
 /// A question ([`QUESTION_TOOL`]) or a plan ([`PLAN_TOOL`]) is the person's for every agent.
 pub fn answers_ask(agent: SessionAgent, mode: PermissionMode, tool: &str) -> bool {
     harness(agent).answers_asks() && mode.allows_unasked() && tool != QUESTION_TOOL && tool != PLAN_TOOL
@@ -635,8 +637,6 @@ pub fn answers_ask(agent: SessionAgent, mode: PermissionMode, tool: &str) -> boo
 mod tests {
     use super::*;
 
-    /// The workbench answers no coding agent's ask, in any mode. It answers Nexus's own agent's permission asks in
-    /// Auto and Full access. It never answers a question or a plan.
     #[test]
     fn workbench_answers_only_nexus_agents_permission_asks_in_auto_and_full_access() {
         let modes = [

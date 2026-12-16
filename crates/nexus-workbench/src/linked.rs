@@ -192,6 +192,8 @@ pub struct Subsessions {
     /// session's own switch (`ThreadPatch::orchestration`) changes one session later.
     pub on: bool,
     pub first_start: crate::session_choice::Preference,
+    /// Where a subsession runs, for projects that saved no place of their own ("Where new sessions run").
+    pub runs_on: crate::session_choice::StartPlace,
     pub limits: Limits,
     /// The wake-up limit for watched commands in any session on this computer.
     pub watch_notice_limit: crate::WatchNoticeLimit,
@@ -211,6 +213,7 @@ impl Default for Subsessions {
         Subsessions {
             on: true,
             first_start: crate::session_choice::Preference::Ask,
+            runs_on: crate::session_choice::StartPlace::Agent,
             limits: Limits::loop_guard(),
             watch_notice_limit: crate::WatchNoticeLimit::default(),
             cross_agent_off: false,
@@ -323,6 +326,9 @@ pub struct OrchError {
     pub gateway_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) candidates: Option<Vec<String>>,
+    /// Where a refused start was to run (`cloud`), so the parent's card names the place the person picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 impl OrchError {
@@ -332,6 +338,7 @@ impl OrchError {
             message: message.into(),
             gateway_code: None,
             candidates: None,
+            location: None,
         }
     }
 }
@@ -520,6 +527,7 @@ impl Workbench {
             config.subsession_agents = subsessions.agents;
             config.subsessions = subsessions.on;
             config.subsessions_first_start = subsessions.first_start;
+            config.subsessions_runs_on = subsessions.runs_on;
             config.watch_notice_limit = subsessions.watch_notice_limit;
             changed
         };
@@ -1362,7 +1370,7 @@ impl Workbench {
     }
 
     /// The mode the session runs in: the lower of the saved one and one its agent has not answered yet.
-    fn mode_in_force(&self, record: &ThreadRecord) -> PermissionMode {
+    pub(crate) fn mode_in_force(&self, record: &ThreadRecord) -> PermissionMode {
         let saved = record.summary.permission_mode;
         match self.pending(&record.summary.id).and_then(|p| p.permission_mode) {
             Some(pending) => saved.lower(pending),
