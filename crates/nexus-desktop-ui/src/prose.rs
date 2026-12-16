@@ -41,7 +41,11 @@ pub fn prose_running(view: TextView, palette: Palette, run: Option<RunCommand>) 
         .font_family("Geist Mono")
         .text_size(px(13.))
         .line_height(px(20.));
-    let style = TextViewStyle::default().code_block(block).table(table_frame());
+    // `overflow_x: scroll` is gpui-kit's adaptive table layout: columns fit their content, shrink to a floor, then
+    // the table scrolls inside the response instead of growing past it.
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    let style = TextViewStyle::default().code_block(block).table(table);
     // Resolve code blocks' percentage widths against the response column, not their content.
     view.w_full()
         .min_w_0()
@@ -49,14 +53,6 @@ pub fn prose_running(view: TextView, palette: Palette, run: Option<RunCommand>) 
         .inline_code_style(inline)
         .style(style)
         .code_block_actions(move |block, _, _| code_block::actions(block, palette, run.as_ref()))
-}
-
-fn table_frame() -> StyleRefinement {
-    // GPUI clips the scrolling rows to a rectangle. Match the frame to that
-    // clip so the header fill meets the border at every scroll position.
-    let mut table = StyleRefinement::default().rounded(px(0.));
-    table.overflow.x = Some(Overflow::Scroll);
-    table
 }
 
 #[cfg(test)]
@@ -110,17 +106,6 @@ mod prose_tests {
             );
             assert!(bounds.size.height > px(40.), "long code must wrap within the column");
         }
-    }
-
-    #[test]
-    fn scrolling_table_frame_has_square_corners() {
-        let frame = super::table_frame();
-        let square = Some(px(0.).into());
-        assert_eq!(frame.overflow.x, Some(gpui_kit::Overflow::Scroll));
-        assert_eq!(frame.corner_radii.top_left, square);
-        assert_eq!(frame.corner_radii.top_right, square);
-        assert_eq!(frame.corner_radii.bottom_left, square);
-        assert_eq!(frame.corner_radii.bottom_right, square);
     }
 
     #[gpui_kit::test]
