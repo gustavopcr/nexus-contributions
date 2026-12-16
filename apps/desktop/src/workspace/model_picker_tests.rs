@@ -1503,11 +1503,11 @@ fn existing_nexus_session_picker_switches_gateway_models_on_machine_runner(cx: &
 
 #[cfg(debug_assertions)]
 #[gpui_kit::test]
-fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut TestAppContext) {
+fn cloud_opencode_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut TestAppContext) {
     let _agents = crate::code_run::fixture_agents(Vec::new());
     let (workspace, cx) = deferred_fixture(cx);
     let calls = MachineCalls::default();
-    let id = "cloud-codex-switch";
+    let id = "cloud-opencode-switch";
     let click = |cx: &mut VisualTestContext, selector: &'static str| {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1532,7 +1532,7 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
             machine: MACHINE.into(),
             agents: vec![
                 agent(SessionAgent::Claude, &["opus"]),
-                agent(SessionAgent::Codex, &["gpt-5"]),
+                agent(SessionAgent::Opencode, &["anthropic/opus"]),
             ],
             error: None,
             checking: true,
@@ -1566,12 +1566,12 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         view.dock.menu = Some(Menu::Model);
         workspace.view = View::Code(view);
 
-        let codex = LaunchRow {
-            agent: SessionAgent::Codex,
-            model: Some("gpt-5".into()),
+        let opencode = LaunchRow {
+            agent: SessionAgent::Opencode,
+            model: Some("anthropic/opus".into()),
         };
-        assert!(workspace.launch_rows(cx).contains(&codex), "cloud Codex row");
-        workspace.pick_model_row(codex, window, cx);
+        assert!(workspace.launch_rows(cx).contains(&opencode), "cloud OpenCode row");
+        workspace.pick_model_row(opencode, window, cx);
         let switch = match &workspace.view {
             View::Code(view) => view.agent_switch.as_ref().expect("confirmation stays open"),
             _ => panic!("code view"),
@@ -1592,8 +1592,8 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         }
         workspace.pick_model_row(
             LaunchRow {
-                agent: SessionAgent::Codex,
-                model: Some("gpt-5".into()),
+                agent: SessionAgent::Opencode,
+                model: Some("anthropic/opus".into()),
             },
             window,
             cx,
@@ -1602,7 +1602,7 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         workspace.confirm_agent_switch(cx);
         assert!(
             calls.sent("wb_thread_switch_agent").is_empty(),
-            "My plan is refused for cloud Codex"
+            "My plan is refused for cloud OpenCode"
         );
         let switch = match &workspace.view {
             View::Code(view) => view.agent_switch.as_ref(),
@@ -1648,8 +1648,8 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         assert_eq!(sent.len(), 1, "one switch after the Organization choice");
         assert_eq!(sent[0]["threadId"], id);
         assert_eq!(sent[0]["expectedAgent"], "claude");
-        assert_eq!(sent[0]["agent"], "codex");
-        assert_eq!(sent[0]["model"], "gpt-5");
+        assert_eq!(sent[0]["agent"], "opencode");
+        assert_eq!(sent[0]["model"], "anthropic/opus");
         assert_eq!(sent[0]["via"], "nexus");
     });
     cx.run_until_parked();
