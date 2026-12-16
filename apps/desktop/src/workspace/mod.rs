@@ -2315,7 +2315,7 @@ impl Workspace {
         // A machine on its way out was read: its row may go by another id now (`cloud_ending.rs`).
         cloud_ending::Ending::follow(self, cx);
         self.cloud_panel_follow(cx);
-        self.open_codex_page_once(cx);
+        self.cloud_ui.codex_pages.open_once(&self.view, cx);
         self.refresh_code(cx);
         cx.notify();
     }

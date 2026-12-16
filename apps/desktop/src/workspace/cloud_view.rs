@@ -99,8 +99,8 @@ pub(super) struct CloudUi {
     sending: HashMap<String, Sent>,
     /// Messages on their way to a machine that has not taken them yet, shown in the queue (`cloud_outgoing.rs`).
     pub outgoing: super::cloud_outgoing::Outgoing,
-    /// The Codex code whose page opened already (`cloud_codex.rs`): each code opens it once.
-    pub codex_opened: Option<String>,
+    /// The Codex codes whose page opened already (`cloud_codex.rs`).
+    pub codex_pages: super::cloud_codex::OpenedPages,
     _search: Subscription,
 }
 
@@ -218,7 +218,7 @@ impl CloudUi {
             woken: HashSet::new(),
             sending: HashMap::new(),
             outgoing: Default::default(),
-            codex_opened: None,
+            codex_pages: Default::default(),
             _search: subscription,
         }
     }

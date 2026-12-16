@@ -3,14 +3,18 @@
 //! instead", which starts the session again on Team API. The words and rules are
 //! `crate::cloud::codex_sign_in`'s; the sign-in itself runs in the start (`cloud::project_start`).
 
+use std::collections::HashSet;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use nexus_workbench::event::{SessionAgent, Via};
+use nexus_workbench::plans::PlanUsage;
 
 use super::cloud_view::{card, note_line, title_line};
 use super::code_view::CodeView;
+use super::plan_probe::Reading;
 use super::{View, Workspace, glyph};
 use crate::cloud::CloudStart;
 use crate::cloud::codex_sign_in::{self as words, Code};
@@ -28,128 +32,132 @@ fn waiting_code(view: &CodeView) -> Option<Code> {
         .flatten()
 }
 
-impl Workspace {
-    /// Whether the first message of `view` waits for Codex's sign-in: it says "Sends when Codex is signed in".
-    pub(super) fn waits_for_codex(&self, view: &CodeView) -> bool {
-        waiting_code(view).is_some()
+/// When the first message of `view` goes: once Codex is signed in while its code waits, else once the machine is ready.
+pub(super) fn sends_when(view: &CodeView) -> &'static str {
+    match waiting_code(view) {
+        Some(_) => words::SENDS_WHEN_SIGNED_IN,
+        None => crate::cloud::words::SENDS_WHEN_READY,
     }
+}
 
-    /// The ChatGPT account this computer's Codex is signed in to, for the card to name.
-    fn codex_email(&self) -> Option<String> {
-        let plans = self.plan_probe.reading()?.as_ref().ok()?;
-        plans
-            .iter()
-            .find(|plan| plan.agent == SessionAgent::Codex && plan.account.is_none() && plan.signed_in)
-            .and_then(|plan| plan.email.clone())
-    }
+/// The ChatGPT account this computer's Codex is signed in to, for the card to name.
+fn codex_email(reading: Option<&Reading>) -> Option<String> {
+    let plans: &[PlanUsage] = reading?.as_deref().ok()?;
+    plans
+        .iter()
+        .find(|plan| plan.agent == SessionAgent::Codex && plan.account.is_none() && plan.signed_in)
+        .and_then(|plan| plan.email.clone())
+}
 
-    /// The machine showed a new code: OpenAI's page opens once for it. Called whenever the machines change.
-    pub(super) fn open_codex_page_once(&mut self, cx: &mut Context<Self>) {
-        let View::Code(view) = &self.view else { return };
+/// The codes whose page opened already: each code opens OpenAI's page once.
+#[derive(Default)]
+pub(super) struct OpenedPages(HashSet<String>);
+
+impl OpenedPages {
+    /// Opens OpenAI's page when `view` shows a code it did not open for. Called whenever the machines change.
+    pub(super) fn open_once(&mut self, view: &View, cx: &mut App) {
+        let View::Code(view) = view else { return };
         let Some(code) = waiting_code(view) else { return };
-        if self.cloud_ui.codex_opened.as_deref() == Some(code.code.as_str()) {
-            return;
+        if self.first(&code) {
+            crate::external_link::open(&code.link, cx);
         }
-        self.cloud_ui.codex_opened = Some(code.code.clone());
-        crate::external_link::open(&code.link, cx);
     }
 
-    /// C1: the code to enter, Copy, the expiry, "Use Team API instead" and "Open the page again". None while no
-    /// code waits.
-    pub(super) fn render_codex_sign_in(
-        &self,
-        view: &CodeView,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let code = waiting_code(view)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
-        let (copy, link) = (code.code.clone(), code.link.clone());
-        let head = h_flex()
-            .gap(px(10.))
-            .items_start()
-            .child(glyph(Lucide::KeyRound, palette.icon))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .gap(px(2.))
-                    .child(title_line(words::TITLE, palette))
-                    .child(note_line(words::note(self.codex_email().as_deref()), palette)),
-            );
-        let line = h_flex()
-            .gap(px(12.))
-            .items_center()
-            .pl(px(26.))
-            .child(
-                div()
-                    .debug_selector(|| "codex-sign-in-code".into())
-                    .font_family(ui::MONO)
-                    .text_size(px(20.))
-                    .text_color(palette.strong)
-                    .child(code.code.clone()),
-            )
-            .child(
-                ui::button("codex-copy", words::COPY, palette)
-                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
-            )
-            .child(note_line(words::expires_line(code.expires_at, now), palette));
-        let actions = h_flex()
-            .gap(px(8.))
-            .justify_end()
-            .child(
-                ui::ghost_button("codex-team-api", words::TEAM_API, palette)
-                    .on_click(cx.listener(|this, _, window, cx| this.codex_on_team_api(window, cx))),
-            )
-            .child(
-                ui::button("codex-open-again", words::OPEN_AGAIN, palette)
-                    .on_click(move |_, _, cx| crate::external_link::open(&link, cx)),
-            );
-        Some(
-            card(palette)
-                .debug_selector(|| "codex-sign-in-card".into())
-                .child(head)
-                .child(line)
-                .child(actions)
-                .into_any_element(),
+    fn first(&mut self, code: &Code) -> bool {
+        self.0.insert(code.code.clone())
+    }
+}
+
+/// C1: the code to enter, Copy, the expiry, "Use Team API instead" and "Open the page again". None while no code waits.
+pub(super) fn render(
+    view: &CodeView,
+    plans: Option<&Reading>,
+    palette: Palette,
+    cx: &mut Context<Workspace>,
+) -> Option<AnyElement> {
+    let code = waiting_code(view)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
+    let (copy, link) = (code.code.clone(), code.link.clone());
+    let head = h_flex()
+        .gap(px(10.))
+        .items_start()
+        .child(glyph(Lucide::KeyRound, palette.icon))
+        .child(
+            v_flex()
+                .flex_1()
+                .gap(px(2.))
+                .child(title_line(words::TITLE, palette))
+                .child(note_line(words::note(codex_email(plans).as_deref()), palette)),
+        );
+    let line = h_flex()
+        .gap(px(12.))
+        .items_center()
+        .pl(px(26.))
+        .child(
+            div()
+                .debug_selector(|| "codex-sign-in-code".into())
+                .font_family(ui::MONO)
+                .text_size(px(20.))
+                .text_color(palette.strong)
+                .child(code.code.clone()),
         )
-    }
+        .child(
+            ui::button("codex-copy", words::COPY, palette)
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+        )
+        .child(note_line(words::expires_line(code.expires_at, now), palette));
+    let actions = h_flex()
+        .gap(px(8.))
+        .justify_end()
+        .child(
+            ui::ghost_button("codex-team-api", words::TEAM_API, palette).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let View::Code(view) = &mut this.view else { return };
+                    let Some((draft, start)) = restart_on_team_api(view) else {
+                        return;
+                    };
+                    this.run_cloud_start(draft, start, window, cx);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            ui::button("codex-open-again", words::OPEN_AGAIN, palette)
+                .on_click(move |_, _, cx| crate::external_link::open(&link, cx)),
+        );
+    Some(
+        card(palette)
+            .debug_selector(|| "codex-sign-in-card".into())
+            .child(head)
+            .child(line)
+            .child(actions)
+            .into_any_element(),
+    )
+}
 
-    /// Settings › Cloud's Codex "Use Team API instead" (A3): Codex sessions run on Team API until the person picks the
-    /// plan again in Who pays, and New session opens on Cloud.
-    pub(super) fn codex_cloud_on_team_api(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.code_form.save_via(SessionAgent::Codex, Some(Via::Nexus));
-        self.open_new_code(window, cx);
-        self.pick_cloud(window, cx);
+/// "Use Team API instead": the start of `view` ends and its machine goes. Answers the draft and the same messages as a
+/// new start on Team API, to run in the same view.
+fn restart_on_team_api(view: &mut CodeView) -> Option<(String, CloudStart)> {
+    let pending = view.pending.as_mut()?;
+    let old = pending.cloud.clone()?;
+    let fresh = team_api_start(&old);
+    pending.new.via = Via::Nexus;
+    pending.failed = None;
+    pending.cloud = Some(fresh.clone());
+    // The old start stops at its next look, and its machine is deleted: it ran nothing yet.
+    old.waiting.end();
+    if let (Some(cloud), Some(machine)) = (crate::cloud::get(), old.run.machine()) {
+        crate::code_run::runtime().spawn(async move {
+            let machines = crate::machines::get();
+            let end = crate::cloud::words::End::Delete;
+            if let Err(error) = crate::cloud::end_session(&machines, &cloud, &machine, end, true).await {
+                eprintln!("nexus-desktop-gpui: cloud: the Codex sign-in machine stays: {error}");
+            }
+        });
     }
-
-    /// "Use Team API instead": this start ends and its machine goes; the same messages start again on Team API, in
-    /// the same view.
-    fn codex_on_team_api(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let View::Code(view) = &mut self.view else { return };
-        let Some(pending) = view.pending.as_mut() else { return };
-        let Some(old) = pending.cloud.clone() else { return };
-        let fresh = team_api_start(&old);
-        pending.new.via = Via::Nexus;
-        pending.failed = None;
-        pending.cloud = Some(fresh.clone());
-        let draft = view.id.clone();
-        // The old start stops at its next look, and its machine is deleted: it ran nothing yet.
-        old.waiting.end();
-        if let (Some(cloud), Some(machine)) = (crate::cloud::get(), old.run.machine()) {
-            crate::code_run::runtime().spawn(async move {
-                let machines = crate::machines::get();
-                let end = crate::cloud::words::End::Delete;
-                if let Err(error) = crate::cloud::end_session(&machines, &cloud, &machine, end, true).await {
-                    eprintln!("nexus-desktop-gpui: cloud: the Codex sign-in machine stays: {error}");
-                }
-            });
-        }
-        self.cloud_ui.codex_opened = None;
-        self.run_cloud_start(draft, fresh, window, cx);
-        cx.notify();
-    }
+    Some((view.id.clone(), fresh))
 }
 
 /// `start` again on Team API: a new request, a new run of the same target, and the messages that waited behind it.
@@ -215,5 +223,18 @@ mod tests {
         assert_eq!(fresh.new.text, "Add pagination");
         assert_eq!(fresh.waiting.take_all().len(), 1);
         assert!(old.waiting.take_all().is_empty());
+    }
+
+    #[test]
+    fn each_code_opens_its_page_once() {
+        let code = |text: &str| Code {
+            code: text.into(),
+            link: "https://auth.openai.com/codex/device".into(),
+            expires_at: 0,
+        };
+        let mut opened = OpenedPages::default();
+        assert!(opened.first(&code("AAAA-11111")));
+        assert!(opened.first(&code("BBBB-22222")));
+        assert!(!opened.first(&code("AAAA-11111")));
     }
 }

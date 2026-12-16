@@ -130,7 +130,7 @@ impl Workspace {
     fn has_plan_account(&self, agent: SessionAgent) -> bool {
         let signed_in = self
             .plan_probe
-            .reading()
+            .local_reading()
             .and_then(|reading| reading.as_ref().ok())
             .is_some_and(|plans| plans.iter().any(|plan| plan.agent == agent && plan.signed_in));
         self.code_form.plans_allowed() && signed_in
