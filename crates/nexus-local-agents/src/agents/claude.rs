@@ -171,6 +171,7 @@ impl LocalAgentT for Claude {
         let mut env = options.env;
         let args = super::route_env(Agent::Claude, &credential).apply(&mut env);
         if matches!(credential, Credential::AgentLogin { .. })
+            && env.get("CLAUDE_CODE_DISABLE_ARTIFACT").is_none_or(|value| value != "1")
             && !env
                 .keys()
                 .any(|name| name == ARTIFACT_ENV || (cfg!(windows) && name.eq_ignore_ascii_case(ARTIFACT_ENV)))

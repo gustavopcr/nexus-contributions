@@ -1062,6 +1062,13 @@ pub fn launch_agent(agent: Agent, argv: &[String], ctx: &Context, config: &Confi
     if agent == Agent::Codex {
         nexus_workbench::mcp_servers::codex_memory::configure(&mut forwarded, &env);
     }
+    match agent {
+        // The direct CLI command uses Nexus Pages for artifacts.
+        Agent::Claude => {
+            env.insert("CLAUDE_CODE_DISABLE_ARTIFACT".into(), "1".into());
+        }
+        Agent::Codex | Agent::Antigravity | Agent::Opencode | Agent::Grok => {}
+    }
     let (mut launch_args, mut launch_env) = agent_launch(
         agent,
         LaunchOptions {
@@ -1077,13 +1084,6 @@ pub fn launch_agent(agent: Agent, argv: &[String], ctx: &Context, config: &Confi
             env,
         },
     );
-    match agent {
-        // Pages replace Claude Code's own artifacts in a Nexus session.
-        Agent::Claude => {
-            launch_env.insert("CLAUDE_CODE_DISABLE_ARTIFACT".into(), "1".into());
-        }
-        Agent::Codex | Agent::Antigravity | Agent::Opencode | Agent::Grok => {}
-    }
     let codex_batch = agent == Agent::Codex && batch_file(&bin);
     if codex_batch
         && let Some(memory) = &memory
