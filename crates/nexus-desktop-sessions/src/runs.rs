@@ -159,14 +159,10 @@ impl Relay {
 }
 
 impl Runs {
-    pub fn result_revision(
-        &self,
-        child: &str,
-        turn: nexus_workbench::linked::results::ResultTurnEnd,
-    ) -> crate::services::browser_calls::Guard {
+    pub fn result_revision(&self, thread: &str, seq: i64) -> crate::services::browser_calls::Guard {
         match self {
-            Self::Here(runner) => runner.result_revision(child, turn),
-            Self::There(relay) => relay.machines.result_revision(&relay.machine, child, turn),
+            Self::Here(runner) => runner.result_revision(thread, seq),
+            Self::There(relay) => relay.machines.result_revision(&relay.machine, thread, seq),
         }
     }
 

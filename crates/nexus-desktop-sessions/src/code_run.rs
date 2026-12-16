@@ -679,12 +679,8 @@ impl CodeRunner {
         source_guard(&self.host)
     }
 
-    pub(crate) fn result_revision(
-        &self,
-        child: &str,
-        turn: nexus_workbench::linked::results::ResultTurnEnd,
-    ) -> crate::services::browser_calls::Guard {
-        self.host.result_revisions.watch("", child, turn)
+    pub(crate) fn result_revision(&self, thread: &str, seq: i64) -> crate::services::browser_calls::Guard {
+        self.host.result_revisions.watch("", thread, seq)
     }
     /// Stable locator for presentation; no runner address or credential.
     pub fn store_source(&self) -> (PathBuf, String) {

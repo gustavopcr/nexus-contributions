@@ -773,6 +773,9 @@ _version: 2
 "Access to the full result was denied.":
   es: "Se denegó el acceso al resultado completo."
   pt-BR: "O acesso ao resultado completo foi negado."
+"Access to the full result is paused.":
+  es: "El acceso al resultado completo está en pausa."
+  pt-BR: "O acesso ao resultado completo está pausado."
 "The command's answer was lost.":
   es: "Se perdió la respuesta del comando."
   pt-BR: "A resposta do comando foi perdida."

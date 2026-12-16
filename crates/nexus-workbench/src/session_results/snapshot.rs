@@ -48,6 +48,7 @@ pub struct Body {
 pub enum Failure {
     Unavailable,
     Denied,
+    Halted,
     Retryable,
     UpdateRequired,
     Asleep,
@@ -90,7 +91,8 @@ impl Request {
             .map_err(|error| match error.code {
                 OrchCode::BadInput | OrchCode::Off | OrchCode::NotYourSession => Failure::Unavailable,
                 OrchCode::OrgMismatch => Failure::Denied,
-                OrchCode::Halted | OrchCode::Failed => Failure::Retryable,
+                OrchCode::Halted => Failure::Halted,
+                OrchCode::Failed => Failure::Retryable,
                 _ => Failure::Denied,
             })?;
         if text.len() > MAX_RESULT_BYTES {

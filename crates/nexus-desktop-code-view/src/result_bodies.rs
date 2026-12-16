@@ -1,6 +1,9 @@
 //! On-demand result bodies for one open transcript.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use gpui_kit::SharedString;
 use nexus_desktop_sessions::code::Block;
@@ -70,11 +73,12 @@ impl From<Body> for Prepared {
 
 impl From<Prepared> for Loaded {
     fn from(body: Prepared) -> Self {
+        let source = body.source.map(|rows| ResultSource::new(rows, body.text.clone()));
         Self {
             text: body.text,
             tests: body.tests,
             digest: body.digest,
-            source: body.source.map(ResultSource::new),
+            source,
         }
     }
 }
@@ -197,6 +201,14 @@ impl Bodies {
         if self.0.is_empty() {
             return;
         }
+        let watched: HashSet<_> = self
+            .0
+            .keys()
+            .filter_map(|place| match place {
+                Place::Frame { message, .. } => Some(*message),
+                Place::Card(_) => None,
+            })
+            .collect();
         let frames: HashMap<_, _> = blocks
             .iter()
             .filter_map(|block| match block.inner() {
@@ -206,7 +218,7 @@ impl Bodies {
                     from: Some(Sender::Session { .. }),
                     rewound: false,
                     ..
-                } => Some((*seq, text)),
+                } if watched.contains(seq) => session_results(text).map(|results| (*seq, results)),
                 _ => None,
             })
             .collect();
@@ -214,10 +226,7 @@ impl Bodies {
             Place::Card(child) => cards.results.get(child) == Some(&entry.result),
             Place::Frame { message, index } => {
                 !cards.has_card(&entry.result.session_id)
-                    && frames
-                        .get(message)
-                        .and_then(|text| session_results(text))
-                        .is_some_and(|results| results.get(*index) == Some(&entry.result))
+                    && frames.get(message).and_then(|results| results.get(*index)) == Some(&entry.result)
             }
         });
     }

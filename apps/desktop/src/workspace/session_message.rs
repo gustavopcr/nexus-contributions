@@ -332,7 +332,11 @@ impl Workspace {
                 Some(index) if removed => view
                     .result_bodies
                     .close(&nexus_desktop_code_view::result_bodies::Place::Frame { message: seq, index }),
-                None if !removed => view.result_bodies.close_batch(seq),
+                None if !removed => {
+                    view.messages_turned
+                        .retain(|(message, child)| *message != seq || child.is_none());
+                    view.result_bodies.close_batch(seq);
+                }
                 _ => {}
             }
             view.list.remeasure_items(ix..ix + 1);

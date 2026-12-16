@@ -986,10 +986,10 @@ impl Machines {
     pub(crate) fn result_revision(
         &self,
         machine: &str,
-        child: &str,
-        turn: nexus_workbench::linked::results::ResultTurnEnd,
+        thread: &str,
+        seq: i64,
     ) -> crate::services::browser_calls::Guard {
-        self.result_revisions.watch(machine, child, turn)
+        self.result_revisions.watch(machine, thread, seq)
     }
 
     #[cfg(feature = "test-support")]

@@ -47,7 +47,7 @@ pub(super) fn render_preview(id: impl Into<SharedString>, raw: &str, palette: Pa
 }
 
 fn write(text: SharedString) -> impl Fn(&ClickEvent, &mut Window, &mut App) {
-    move |_, _, cx| super::transcript_clipboard::write(text.to_string(), cx)
+    move |_, _, cx| crate::ui::clipboard::write(text.to_string(), cx)
 }
 
 pub(super) fn render_retrieved(
@@ -76,7 +76,8 @@ fn source_view(
     let source = source.clone();
     let scrollbar = source.clone();
     let state = source.list.clone();
-    let rows = list(state.clone(), move |index, _, _| {
+    let rows = list(state, move |index, _, _| {
+        let (offset, text) = source.row(&text, index);
         div()
             .w_full()
             .min_w_0()
@@ -84,10 +85,10 @@ fn source_view(
             .line_height(px(nexus_desktop_code_view::result_source::LINE_HEIGHT))
             .font_family("Geist Mono")
             .debug_selector(move || format!("result-source-row-{index}"))
-            .child(crate::ui::message_text::MessageText::new(
-                ("result-source", index),
-                source.row(&text, index),
-            ))
+            .child(
+                crate::ui::message_text::MessageText::new(("result-source", index), text)
+                    .with_source(source.selection.clone(), offset),
+            )
             .into_any_element()
     });
     v_flex()
@@ -235,6 +236,37 @@ mod tests {
         });
         assert!(list.bounds_for_item(0).is_none());
         assert!(list.bounds_for_item(last).unwrap().bottom() <= source.viewport_bounds().bottom());
+    }
+
+    #[gpui_kit::test]
+    fn source_selection_copies_exact_unicode_and_blank_lines_across_rows_47_through_49(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let json = format!("  {{\"answer\":\"{}\"}}\n\n  last line  ", "🙂é".repeat(500));
+        let raw = format!("{}{json}", "x\n".repeat(47 * 48));
+        let body = Loaded::from(Prepared::from(Snapshot::new(raw).expect("source within budget")));
+        let list = body.source.as_ref().expect("virtual source").list.clone();
+        assert_eq!(list.item_count(), 50);
+        let (_, cx) = cx.add_window_view(|_, _| Retrieved(body));
+        cx.simulate_resize(size(px(2500.), px(700.)));
+        list.scroll_to(ListOffset {
+            item_ix: 47,
+            offset_in_item: px(0.),
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let first = cx.debug_bounds("result-source-row-47").expect("first source row");
+        let last = cx.debug_bounds("result-source-row-49").expect("last source row");
+        let start = first.origin + point(px(1.), px(10.));
+        let end = last.bottom_right() - point(px(18.), px(3.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(TextSelection::selected_text(window, cx), json);
+        });
     }
 
     #[gpui_kit::test]

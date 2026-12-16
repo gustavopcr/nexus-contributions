@@ -403,7 +403,6 @@ mod title_bar;
 use crate::ui::title_fade;
 mod tool_body;
 mod transcript;
-mod transcript_clipboard;
 mod update_restart;
 mod update_toast;
 mod uploads;
@@ -3174,10 +3173,11 @@ impl Render for Workspace {
             return div()
                 .id("panel-text-menu")
                 .size_full()
+                .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| crate::ui::clipboard::cancel(cx))
                 .child(usage::listener(self.panel, &self.view, window))
                 .child(crate::selection::release_ends_selection())
                 .child(self.render_panel(window, cx))
-                .context_menu(transcript_clipboard::selection_menu)
+                .context_menu(message_text::selection_menu)
                 .into_any_element();
         }
         let palette = Palette::for_choice(self.theme, window.appearance());
@@ -3316,7 +3316,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .relative()
             .track_focus(&self.focus)
-            .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| transcript_clipboard::cancel(cx))
+            .capture_action(|_: &gpui_kit::base::input::Copy, _, cx| crate::ui::clipboard::cancel(cx))
             .on_action(cx.listener(Self::on_new_chat))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_find_chat))
@@ -3463,7 +3463,7 @@ impl Render for Workspace {
                 self.render_image_viewer(palette, window, cx)
                     .map(|viewer| deferred(viewer).with_priority(3)),
             )
-            .context_menu(transcript_clipboard::selection_menu)
+            .context_menu(message_text::selection_menu)
             .into_any_element()
     }
 }

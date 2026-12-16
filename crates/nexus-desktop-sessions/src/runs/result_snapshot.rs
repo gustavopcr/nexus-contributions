@@ -205,7 +205,7 @@ mod tests {
         let runner = Rc::new(runner);
         let runs = Runs::Here(runner.clone());
         let reader = runs.result_reader(runner.source_guard()).unwrap();
-        let revision = runs.result_revision("child", seq.try_into().unwrap());
+        let revision = runs.result_revision("child", seq);
         let mut request = Request {
             thread_id: "parent".into(),
             child_id: "child".into(),
@@ -217,6 +217,10 @@ mod tests {
         };
         assert_eq!(body.text, text);
         request.expected = Some(body.digest);
+        assert_eq!(reader.snapshot(request.clone()).await, Ok(snapshot::Answer::Confirmed));
+        store.set_halt("parent", Some("person")).unwrap();
+        assert_eq!(reader.snapshot(request.clone()).await, Err(Failure::Halted));
+        store.set_halt("parent", None).unwrap();
         assert_eq!(reader.snapshot(request.clone()).await, Ok(snapshot::Answer::Confirmed));
         runner
             .git(move |api| async move { api.rewind_message("child", rewind).await })
@@ -235,10 +239,12 @@ mod tests {
         let machines = machines(&fake);
         machines.sync(&settings(&[("m1", "me@box")]));
         until("connected", || machines.connected_as("m1").is_some()).await;
-        let kept = machines.result_revision("m1", "child", 5.try_into().unwrap());
-        let cut = machines.result_revision("m1", "child", 7.try_into().unwrap());
-        let other = machines.result_revision("m2", "child", 7.try_into().unwrap());
-        let ordering = machines.result_revision("m1", "marker", 7.try_into().unwrap());
+        let kept = machines.result_revision("m1", "child", 5);
+        let cut = machines.result_revision("m1", "child", 7);
+        let other = machines.result_revision("m2", "child", 7);
+        let ordering = machines.result_revision("m1", "marker", 7);
+        let parent_delivery = machines.result_revision("m1", "parent", 7);
+        let other_delivery = machines.result_revision("m2", "parent", 7);
         let push = |thread, seq, event| {
             fake.push(
                 "wb:event",
@@ -253,6 +259,10 @@ mod tests {
         until("unfollowed child revert handled", || !cut()).await;
         assert!(kept());
         assert!(other());
+        assert!(parent_delivery());
+        push("parent", 9, json!({ "kind": "rewind", "before": 7 }));
+        until("parent delivery revoked", || !parent_delivery()).await;
+        assert!(other_delivery());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

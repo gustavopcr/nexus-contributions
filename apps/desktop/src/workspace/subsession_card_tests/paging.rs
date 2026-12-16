@@ -110,9 +110,12 @@ fn opening_a_pageable_row_reads_once_and_copy_rechecks_access(cx: &mut TestAppCo
     assert!(cx.debug_bounds("load-full-session-result").is_none());
     click(cx, copy);
     cx.run_until_parked();
-    let _ = answer(&pending, Ok(Err(Failure::Unavailable)), cx);
+    let _ = answer(&pending, Ok(Err(Failure::Halted)), cx);
+    assert!(cx.debug_bounds("load-full-session-result").is_some());
     click(cx, copy);
     assert_clipboard(cx, &preview_of(&raw));
+    click(cx, "load-full-session-result");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(raw).unwrap()))), cx);
 }
 
 #[gpui_kit::test]
@@ -159,6 +162,67 @@ fn a_child_revert_clears_an_open_body_and_ignores_a_late_copy(cx: &mut TestAppCo
     assert!(cx.debug_bounds("load-full-session-result").is_some());
     let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
     assert_clipboard(cx, &preview_of(&raw));
+}
+
+#[gpui_kit::test]
+fn a_parent_cut_blocks_late_card_copy_before_the_transcript_refresh(cx: &mut TestAppContext) {
+    use nexus_workbench::event::{StoredEvent, WbEvent};
+
+    let text = raw("Delivered to parent");
+    let mut events: Vec<_> = start("call-1", "t_tax").into();
+    events.push(results(&[result_frame(&text, 7, true)]));
+    let (workspace, cx) = open(cx, events);
+    let (_dir, pending) = install(&workspace, cx);
+    click(cx, "subsession-card-head-t_tax");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(text.clone()).unwrap()))), cx);
+    let copy = "subsession-result-t_tax-copy";
+    let push = |keeps_delivery, cx: &mut VisualTestContext| {
+        workspace.update(cx, |ws, _| {
+            let View::Code(view) = &ws.view else {
+                panic!("parent transcript")
+            };
+            let delivery = view
+                .subsessions
+                .result_delivery("t_tax")
+                .expect("saved delivery sequence");
+            ws.code_state.run_fixtures[PARENT].result_event_for_test(&StoredEvent {
+                thread_id: PARENT.into(),
+                seq: delivery + 2,
+                at: 0,
+                event: WbEvent::Rewind {
+                    before: delivery + i64::from(keeps_delivery),
+                    cursor: None,
+                },
+            });
+        });
+    };
+    click(cx, copy);
+    push(true, cx);
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, &text);
+
+    cx.write_to_clipboard(ClipboardItem::new_string("new clipboard contents".into()));
+    click(cx, copy);
+    push(false, cx);
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, "new clipboard contents");
+    assert!(cx.debug_bounds("load-full-session-result").is_some());
+}
+
+#[gpui_kit::test]
+fn reopening_a_batch_reloads_each_known_child_only_when_opened(cx: &mut TestAppContext) {
+    let raw = raw("A result in a batch");
+    let (workspace, cx) = open(cx, vec![results(&[result_frame(&raw, 7, true)])]);
+    let (_dir, pending) = install(&workspace, cx);
+    let row = "session-result-1-0";
+    click(cx, row);
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(raw.clone()).unwrap()))), cx);
+    click(cx, "session-message-1");
+    click(cx, "session-message-1");
+    cx.run_until_parked();
+    assert!(pending.lock().unwrap().is_empty());
+    click(cx, row);
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(raw).unwrap()))), cx);
 }
 
 #[gpui_kit::test]

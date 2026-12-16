@@ -72,6 +72,7 @@ pub(super) fn render(
         Some(State::Loading) => Some(tr("Loading full result…")),
         Some(State::Failed(Failure::Unavailable)) => Some(tr("The full result is unavailable.")),
         Some(State::Failed(Failure::Denied)) => Some(tr("Access to the full result was denied.")),
+        Some(State::Failed(Failure::Halted)) => Some(tr("Access to the full result is paused.")),
         Some(State::Failed(Failure::Retryable)) => Some(tr("The full result could not load.")),
         Some(State::Failed(Failure::UpdateRequired)) => Some(tr("Update the Nexus host to load the full result.")),
         Some(State::Failed(Failure::Asleep)) => Some(tr("This machine is asleep. Try again when it wakes.")),
@@ -168,15 +169,16 @@ fn source(ws: &Workspace, parent: &str) -> Option<(Runs, Current)> {
     Some((runs, current))
 }
 
-fn row(ws: &Workspace, parent: &str, place: &Place, result: &ReadResult) -> Option<usize> {
+fn row(ws: &Workspace, parent: &str, place: &Place, result: &ReadResult) -> Option<(usize, i64)> {
     let View::Code(view) = &ws.view else { return None };
     if view.id != parent {
         return None;
     }
     match place {
-        Place::Card(child) => {
-            (view.subsessions.results.get(child)? == result).then_some(*view.subsessions.starts.get(child)?)
-        }
+        Place::Card(child) => (view.subsessions.results.get(child)? == result).then_some((
+            *view.subsessions.starts.get(child)?,
+            view.subsessions.result_delivery(child)?,
+        )),
         Place::Frame { message, index } => {
             let (row, (text, sender)) =
                 view.blocks
@@ -196,7 +198,7 @@ fn row(ws: &Workspace, parent: &str, place: &Place, result: &ReadResult) -> Opti
                 && subsession_card::own_results(ws, sender, text)?
                     .iter()
                     .any(|(at, read)| at == index && read == result))
-            .then_some(row)
+            .then_some((row, *message))
         }
     }
 }
@@ -261,7 +263,7 @@ fn read(
         }
         _ => return,
     };
-    let Some(ix) = row(ws, parent, &place, &result) else {
+    let Some((ix, delivery)) = row(ws, parent, &place, &result) else {
         return;
     };
     let Some((turn_end_seq, prefix)) = result.page_request() else {
@@ -273,9 +275,10 @@ fn read(
         .or_else(|| {
             source.as_ref().map(|(runs, current)| {
                 let source = current.clone();
-                let revision = runs.result_revision(&result.session_id, turn_end_seq);
+                let child = runs.result_revision(&result.session_id, turn_end_seq.into());
+                let receipt = runs.result_revision(parent, delivery);
                 // Each read has its own identity even if it uses the same source.
-                Arc::new(move || source() && revision()) as Current
+                Arc::new(move || source() && child() && receipt()) as Current
             })
         })
         .unwrap_or_else(|| Arc::new(|| true));
@@ -292,7 +295,7 @@ fn read(
     }
     view.list.remeasure_items(ix..ix + 1);
     cx.notify();
-    let copy = expected.map(|_| super::transcript_clipboard::Intent::begin(cx));
+    let copy = expected.map(|_| crate::ui::clipboard::Intent::begin(cx));
     let request = Request {
         thread_id: parent.to_string(),
         child_id: result.session_id.clone(),
@@ -325,11 +328,11 @@ fn read(
             Err(error) => Err(error),
         };
         if let Err(error) = this.update(cx, |ws, cx| {
-            let ix = row(ws, &parent, &place, &result);
+            let row = row(ws, &parent, &place, &result);
             let View::Code(view) = &mut ws.view else { return };
-            let Some(ix) = ix.filter(|_| current() && open(view, &place)) else {
+            let Some((ix, _)) = row.filter(|(_, seq)| *seq == delivery && current() && open(view, &place)) else {
                 if view.result_bodies.discard(&place, &current)
-                    && let Some(ix) = ix
+                    && let Some((ix, _)) = row
                 {
                     view.list.remeasure_items(ix..ix + 1);
                     cx.notify();

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::base::ScrollbarHandle;
 use gpui_kit::{Bounds, ListAlignment, ListOffset, ListState, Pixels, Point, SharedString, Size, point, px, size};
+use nexus_desktop_ui::source_selection::SourceSelection;
 
 const MARKDOWN_BYTES: usize = 32 * 1024;
 const MARKDOWN_LINES: usize = 96;
@@ -46,21 +47,23 @@ pub struct ResultSource {
     offsets: Arc<[usize]>,
     row_height: Pixels,
     pub list: ListState,
+    pub selection: SourceSelection,
 }
 
 impl ResultSource {
-    pub(crate) fn new(rows: SourceRows) -> Self {
+    pub(crate) fn new(rows: SourceRows, text: SharedString) -> Self {
         let list = ListState::new(rows.offsets.len() - 1, ListAlignment::Top, px(100.));
         Self {
             offsets: rows.offsets.into(),
             row_height: px(rows.estimated_lines * LINE_HEIGHT),
             list,
+            selection: SourceSelection::new(text),
         }
     }
 
-    pub fn row(&self, text: &str, index: usize) -> SharedString {
+    pub fn row(&self, text: &str, index: usize) -> (usize, SharedString) {
         let range = self.offsets[index]..self.offsets[index + 1];
-        text[range].to_owned().into()
+        (range.start, text[range].to_owned().into())
     }
 }
 

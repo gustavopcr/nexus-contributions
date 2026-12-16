@@ -9,7 +9,6 @@ use std::{
 };
 
 use nexus_workbench::event::{StoredEvent, WbEvent};
-use nexus_workbench::linked::results::ResultTurnEnd;
 
 use crate::services::browser_calls::Guard;
 
@@ -18,12 +17,12 @@ pub(crate) struct Revisions(Mutex<HashMap<String, Vec<Watch>>>);
 
 struct Watch {
     thread: String,
-    turn: ResultTurnEnd,
+    seq: i64,
     valid: Weak<AtomicBool>,
 }
 
 impl Revisions {
-    pub(crate) fn watch(&self, host: &str, thread: &str, turn: ResultTurnEnd) -> Guard {
+    pub(crate) fn watch(&self, host: &str, thread: &str, seq: i64) -> Guard {
         let valid = Arc::new(AtomicBool::new(true));
         let mut by_host = self.0.lock().unwrap_or_else(|err| err.into_inner());
         by_host.retain(|_, watches| {
@@ -32,7 +31,7 @@ impl Revisions {
         });
         by_host.entry(host.to_owned()).or_default().push(Watch {
             thread: thread.to_owned(),
-            turn,
+            seq,
             valid: Arc::downgrade(&valid),
         });
         Arc::new(move || valid.load(Ordering::Acquire))
@@ -51,7 +50,7 @@ impl Revisions {
                 let Some(valid) = watch.valid.upgrade() else {
                     return false;
                 };
-                if watch.thread == event.thread_id && (first_removed..event.seq).contains(&i64::from(watch.turn)) {
+                if watch.thread == event.thread_id && (first_removed..event.seq).contains(&watch.seq) {
                     valid.store(false, Ordering::Release);
                     invalidated = true;
                     return false;
