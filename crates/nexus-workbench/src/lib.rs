@@ -5818,7 +5818,7 @@ impl Workbench {
         if record.summary.parent_thread_id.is_some() && record.summary.worktree.is_none() {
             return Err(linked::NO_WORKTREE.into());
         }
-        // Never above an ancestor's mode or effort, whatever was stored when it last ran.
+        // Never above an ancestor's permission mode, whatever was stored when it last ran.
         let record = self.clamp_to_ancestors(record)?;
         let mut record = self.side_chat_read_only(record)?;
         if record.summary.agent.permission_settings().is_some()
@@ -8018,7 +8018,7 @@ impl Workbench {
                 }
             }
             // A switch down takes every descendant down with it.
-            self.lower_descendants(thread_id, Some(mode), false);
+            self.lower_descendants(thread_id, mode);
         }
         self.append(
             thread_id,
@@ -8601,15 +8601,10 @@ impl Workbench {
         {
             return Err("This session is not waiting for a plan's usage limit to reset.".into());
         }
-        // A linked session never runs above the sessions it was started under.
+        // A linked session's permissions stay within its ancestors' limits.
         let mut lowered = patch.permission_mode;
         if let Some(mode) = lowered {
             self.check_mode(thread_id, mode)?;
-        }
-        let effort = patch.effort;
-        if let Some(effort) = effort {
-            let changes_model = patch.model.as_ref().is_some_and(|model| model != &before.model);
-            self.check_effort(thread_id, effort, changes_model)?;
         }
         if patch.orchestration == Some(true) {
             self.check_orchestration(thread_id)?;
@@ -8742,8 +8737,8 @@ impl Workbench {
             self.fire_hooks(hooks::Fire::snoozed(thread_id, until));
         }
         // Every descendant comes down with it: stored at once, a running one's through its agent.
-        if lowered.is_some() || effort.is_some() {
-            self.lower_descendants(thread_id, lowered, effort.is_some());
+        if let Some(mode) = lowered {
+            self.lower_descendants(thread_id, mode);
         }
         self.forward_name(thread_id, renamed);
         Ok(summary)
