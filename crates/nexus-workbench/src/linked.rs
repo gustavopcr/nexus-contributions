@@ -326,6 +326,9 @@ pub struct OrchError {
     pub gateway_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) candidates: Option<Vec<String>>,
+    /// Where a refused start was to run (`cloud`), so the parent's card names the place the person picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 
 impl OrchError {
@@ -335,6 +338,7 @@ impl OrchError {
             message: message.into(),
             gateway_code: None,
             candidates: None,
+            location: None,
         }
     }
 }

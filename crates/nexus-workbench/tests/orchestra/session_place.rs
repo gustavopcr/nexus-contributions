@@ -12,6 +12,8 @@ use nexus_workbench::session_choice::{Preference, StartPlace};
 #[derive(Default, Clone)]
 struct FakeCloud {
     starts: Arc<Mutex<Vec<CloudStart>>>,
+    /// Gateway's code for refusing every start, when set.
+    refuse: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeCloud {
@@ -24,6 +26,13 @@ impl CloudSessions for FakeCloud {
     fn start(&self, start: CloudStart) -> BoxFuture<'static, Result<CloudSession, CloudRefusal>> {
         let this = self.clone();
         Box::pin(async move {
+            if let Some(code) = this.refuse.lock().expect("refuse").clone() {
+                return Err(CloudRefusal {
+                    status: 403,
+                    code: Some(code),
+                    message: "No cloud machine can start for this project.".into(),
+                });
+            }
             let mut starts = this.starts.lock().expect("starts");
             starts.push(start);
             Ok(CloudSession {
@@ -105,6 +114,26 @@ async fn the_card_moves_a_cloud_request_to_this_computer() {
     let answer = result_data(&read_answer(&mut stream).await);
     assert_eq!(answer["location"], "local");
     assert_eq!(fake.started(), 0);
+    done(lead).await;
+}
+
+#[tokio::test]
+async fn a_refused_cloud_start_names_the_place_the_card_picked() {
+    let (lead, fake) = placed_lead("place-refused", Preference::Ask, true).await;
+    *fake.refuse.lock().expect("refuse") = Some("machines_unavailable".into());
+    // The agent asks for this computer; the person picks Cloud on the card.
+    let mut stream = open_call(&lead.at, &start_at("refused", "local")).await;
+    let card = pending_choice(&lead).await;
+    lead.s
+        .workbench
+        .answer_session_start_at(&lead.id, &card.id, Preference::New, false, Some(Location::Cloud), None)
+        .expect("start it in the cloud");
+    let rpc = stream_result(&read_answer(&mut stream).await);
+    assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+    let refusal: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().expect("text")).expect("refusal json");
+    assert_eq!(refusal["location"], "cloud", "{refusal}");
+    assert_eq!(refusal["code"], "machines_unavailable");
     done(lead).await;
 }
 
