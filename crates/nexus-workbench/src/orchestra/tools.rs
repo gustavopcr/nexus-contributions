@@ -616,8 +616,15 @@ pub(crate) fn result(answer: Result<Value, OrchError>) -> Value {
         Err(OrchError {
             gateway_code: Some(code),
             message,
+            location,
             ..
-        }) => text_result(json!({"code": code, "message": message}).to_string(), true),
+        }) => {
+            let mut body = json!({"code": code, "message": message});
+            if let Some(location) = location {
+                body["location"] = json!(location);
+            }
+            text_result(body.to_string(), true)
+        }
         Err(error) => text_result(json!(error).to_string(), true),
     }
 }

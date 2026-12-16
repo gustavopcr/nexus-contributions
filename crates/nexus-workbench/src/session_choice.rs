@@ -415,7 +415,14 @@ impl Workbench {
         transport: ChildTransport,
     ) -> std::result::Result<Value, OrchError> {
         if transport == ChildTransport::Gateway {
-            let started = self.start_child_on(parent, child, transport).await?;
+            // A refusal names the place: the person may have picked Cloud on the card for a local request.
+            let started = self
+                .start_child_on(parent, child, transport)
+                .await
+                .map_err(|mut error| {
+                    error.location = Some("cloud".into());
+                    error
+                })?;
             return Ok(
                 json!({"choice":"new", "session_id": started.id(), "location": "cloud", "status": "starting",
                        "next": "End your turn now: its result arrives when you call wait_sessions."}),
