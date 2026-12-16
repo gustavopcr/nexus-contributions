@@ -21,6 +21,7 @@ mod assistant_title;
 mod backdrop;
 mod backdrop_live;
 mod blocked_models;
+mod bot_pay;
 mod bulk_delete;
 mod chat_attachments;
 mod chat_choices;
@@ -3519,7 +3520,11 @@ impl Workspace {
             View::Models => self.render_models(palette, cx).into_any_element(),
             View::Pull(page) => div().size_full().child(page.clone()).into_any_element(),
             View::Resources(page) => div().size_full().child(page.clone()).into_any_element(),
-            View::Bot(page) => div().size_full().child(page.clone()).into_any_element(),
+            View::Bot(page) => {
+                // The budget and the plan setting change under an open page.
+                self.sync_bot_pay(page, cx);
+                div().size_full().child(page.clone()).into_any_element()
+            }
             View::Page(_) => match &self.native_page {
                 // The Assistant's views, under the strip that moves between them; the thread without it (`assistant.rs`).
                 Some((id, view)) if self.assistant_strip(*id) => self.render_assistant(*id, view.clone(), palette, cx),

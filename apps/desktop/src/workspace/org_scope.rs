@@ -320,6 +320,9 @@ impl Workspace {
             .unwrap_or_default();
         self.reset_chat(cx);
         let page = cx.new(|cx| crate::pages::bots::BotPage::new(bots, id.to_string(), org_name, cx));
+        let open = self.bot_open_page(cx);
+        page.update(cx, |page, _| page.set_open_page(open));
+        self.sync_bot_pay(&page, cx);
         self.set_view(View::Bot(page), cx);
         cx.notify();
     }
