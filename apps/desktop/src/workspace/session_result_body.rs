@@ -130,10 +130,11 @@ fn action(
     let place = place.clone();
     let result = result.clone();
     let workspace = cx.entity().downgrade();
-    move |_, _, cx| {
+    move |_, window, cx| {
         cx.stop_propagation();
+        let window = window.window_handle().window_id();
         if let Err(error) = workspace.update(cx, |this, cx| {
-            read(this, &parent, place.clone(), result.clone(), trigger, cx);
+            read(this, &parent, place.clone(), result.clone(), trigger, Some(window), cx);
         }) {
             log::debug!("Result action outlived its window: {error}");
         }
@@ -223,7 +224,7 @@ fn open(view: &CodeView, place: &Place) -> bool {
 pub(super) fn opened(ws: &mut Workspace, place: Place, result: ReadResult, cx: &mut Context<Workspace>) {
     let View::Code(view) = &ws.view else { return };
     let parent = view.id.clone();
-    read(ws, &parent, place, result, Trigger::Open, cx);
+    read(ws, &parent, place, result, Trigger::Open, None, cx);
 }
 
 pub(super) fn discard_revoked(ws: &mut Workspace, cx: &mut Context<Workspace>) {
@@ -253,6 +254,7 @@ fn read(
     place: Place,
     result: ReadResult,
     trigger: Trigger,
+    window: Option<WindowId>,
     cx: &mut Context<Workspace>,
 ) {
     let (expected, original) = match (trigger, cached(ws, &place, &result)) {
@@ -295,7 +297,9 @@ fn read(
     }
     view.list.remeasure_items(ix..ix + 1);
     cx.notify();
-    let copy = expected.map(|_| crate::ui::clipboard::Intent::begin(cx));
+    let copy = expected
+        .and(window)
+        .map(|window| crate::ui::clipboard::Intent::begin(window, cx));
     let request = Request {
         thread_id: parent.to_string(),
         child_id: result.session_id.clone(),

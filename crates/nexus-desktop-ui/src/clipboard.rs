@@ -2,25 +2,38 @@
 
 use std::rc::{Rc, Weak};
 
-use gpui_kit::{App, ClipboardItem, Global, SharedString};
+use gpui_kit::{App, ClipboardItem, Global, SharedString, WindowId};
 
-struct Pending(Weak<()>);
+struct Pending {
+    window: WindowId,
+    token: Weak<()>,
+}
 
 impl Global for Pending {}
 
-pub struct Intent(Rc<()>);
+pub struct Intent {
+    token: Rc<()>,
+    write_generation: u64,
+}
 
 impl Intent {
-    pub fn begin(cx: &mut App) -> Self {
-        let intent = Rc::new(());
-        cx.set_global(Pending(Rc::downgrade(&intent)));
-        Self(intent)
+    pub fn begin(window: WindowId, cx: &mut App) -> Self {
+        let token = Rc::new(());
+        cx.set_global(Pending {
+            window,
+            token: Rc::downgrade(&token),
+        });
+        Self {
+            token,
+            write_generation: cx.clipboard_write_generation(),
+        }
     }
 
     pub fn finish(self, text: SharedString, cx: &mut App) {
-        if cx
-            .try_global::<Pending>()
-            .is_some_and(|pending| pending.0.ptr_eq(&Rc::downgrade(&self.0)))
+        if self.write_generation == cx.clipboard_write_generation()
+            && cx
+                .try_global::<Pending>()
+                .is_some_and(|pending| pending.token.ptr_eq(&Rc::downgrade(&self.token)))
         {
             write(text.to_string(), cx);
         }
@@ -29,7 +42,16 @@ impl Intent {
 
 pub fn cancel(cx: &mut App) {
     if cx.has_global::<Pending>() {
-        cx.global_mut::<Pending>().0 = Weak::new();
+        cx.global_mut::<Pending>().token = Weak::new();
+    }
+}
+
+pub fn cancel_window(window: WindowId, cx: &mut App) {
+    if cx
+        .try_global::<Pending>()
+        .is_some_and(|pending| pending.window == window)
+    {
+        cancel(cx);
     }
 }
 

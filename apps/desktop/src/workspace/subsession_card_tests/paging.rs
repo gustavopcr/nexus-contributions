@@ -290,3 +290,76 @@ fn the_latest_copy_wins_when_earlier_confirmations_arrive_later(cx: &mut TestApp
     let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
     assert_clipboard(cx, &preview_of(&preview));
 }
+
+#[gpui_kit::test]
+fn copy_branch_and_other_clipboard_writes_supersede_a_delayed_result(cx: &mut TestAppContext) {
+    let full = raw("Report");
+    let (workspace, cx) = open(cx, vec![results(&[result_frame(&full, 7, true)])]);
+    let (_dir, pending) = install(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.projects[0].sessions[0].branch = Some("result-branch".into());
+        ws.focus.focus(window, cx);
+        cx.notify();
+    });
+    click(cx, "session-result-1-0");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(full).unwrap()))), cx);
+    let copy = "session-result-1-0-body-copy";
+    click(cx, copy);
+    cx.dispatch_action(crate::workspace::session_keys::CopyBranch);
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, "result-branch");
+
+    click(cx, copy);
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("other Desktop copy".into())));
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, "other Desktop copy");
+}
+
+#[gpui_kit::test]
+fn leaving_the_window_cancels_a_pending_clipboard_write_and_copy_can_retry(cx: &mut TestAppContext) {
+    use nexus_workbench::store::{Store, ThreadRecord};
+
+    let full = raw("Report");
+    let delivered = results(&[result_frame(&full, 7, true)]);
+    let (workspace, cx) = open(cx, vec![delivered.clone()]);
+    let (dir, pending) = install(&workspace, cx);
+    let store = Store::open(&dir.path().join("workbench.sqlite3")).expect("the fixture store");
+    let project = store.add_project(dir.path(), 1).expect("the parent project");
+    // Activation reloads sessions from the store. Keep the parent and its child there too.
+    for (id, parent) in [(PARENT, None), ("t_tax", Some(PARENT))] {
+        let summary = serde_json::from_value(json!({
+            "id": id, "projectId": project.id, "title": id, "agent": "codex", "permissionMode": "default",
+            "via": "nexus", "status": "idle", "costUsd": 0, "nexusSessions": [], "createdAt": 1,
+            "updatedAt": 1, "archived": false, "parentThreadId": parent
+        }))
+        .expect("session summary");
+        store
+            .insert_thread(&ThreadRecord {
+                summary,
+                native_id: id.into(),
+                native_started: false,
+                scope: "gw|org".into(),
+                fork_from: None,
+                seed: None,
+                automatic_title: false,
+                delivered_seq: 0,
+                halt: None,
+            })
+            .expect("saved session");
+    }
+    store.append(PARENT, 1, &delivered).expect("saved delivery");
+    click(cx, "session-result-1-0");
+    let _ = answer(&pending, Ok(Ok(Answer::Body(Body::new(full.clone()).unwrap()))), cx);
+    let copy = "session-result-1-0-body-copy";
+    click(cx, copy);
+    cx.deactivate_window();
+    cx.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string("copy outside Desktop".into()));
+    workspace.update_in(cx, |_, window, _| window.activate_window());
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, "copy outside Desktop");
+
+    click(cx, copy);
+    let _ = answer(&pending, Ok(Ok(Answer::Confirmed)), cx);
+    assert_clipboard(cx, &full);
+}

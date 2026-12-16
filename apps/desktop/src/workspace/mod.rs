@@ -952,6 +952,7 @@ impl Workspace {
                     this.activated(cx);
                 }
                 if !window.is_window_active() {
+                    crate::ui::clipboard::cancel_window(window.window_handle().window_id(), cx);
                     this.code_state.card_input.blur();
                     this.dismiss_cite(cx);
                 }

@@ -321,7 +321,7 @@ mod view_tests {
     fn copy_puts_the_blocks_code_on_the_clipboard(cx: &mut TestAppContext) {
         let cx = answer("Try this:\n\n```rust\nfn main() {}\n```\n", None, cx);
         assert!(cx.debug_bounds("code-run").is_none(), "Rust is not a shell");
-        let pending = cx.update(|_, cx| crate::clipboard::Intent::begin(cx));
+        let pending = cx.update(|window, cx| crate::clipboard::Intent::begin(window.window_handle().window_id(), cx));
         click(cx, "code-copy");
         cx.update(|_, cx| pending.finish("earlier result".into(), cx));
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
