@@ -1508,6 +1508,31 @@ fn cloud_opencode_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut
     let (workspace, cx) = deferred_fixture(cx);
     let calls = MachineCalls::default();
     let id = "cloud-opencode-switch";
+    // OpenCode is absent from the handoff picker. Set up the confirmation directly to test its payer rules.
+    let seed_switch = |workspace: &mut Workspace| {
+        let runs = workspace.runs(id).expect("fixture runs");
+        let skip_notice = workspace.code_form.skip_agent_switch_notice();
+        let View::Code(view) = &mut workspace.view else {
+            panic!("code view");
+        };
+        view.agent_switch = Some(crate::workspace::agent_switch::PendingSwitch {
+            target: nexus_workbench::agent_switch::AgentSwitch {
+                expected_agent: SessionAgent::Claude,
+                agent: SessionAgent::Opencode,
+                model: Some("anthropic/opus".into()),
+                effort: None,
+                via: Via::Subscription,
+                account: None,
+                fast: false,
+            },
+            source: runs.source(),
+            runs,
+            busy: false,
+            skip_notice,
+            error: None,
+            context_tokens: None,
+        });
+    };
     let click = |cx: &mut VisualTestContext, selector: &'static str| {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1562,16 +1587,11 @@ fn cloud_opencode_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut
             added_at: 0,
             empty_workspace: false,
         }];
-        let mut view = crate::workspace::code_view::new_code_view(id.into(), window, cx);
-        view.dock.menu = Some(Menu::Model);
-        workspace.view = View::Code(view);
+        workspace.view = View::Code(crate::workspace::code_view::new_code_view(id.into(), window, cx));
 
-        let opencode = LaunchRow {
-            agent: SessionAgent::Opencode,
-            model: Some("anthropic/opus".into()),
-        };
-        assert!(workspace.launch_rows(cx).contains(&opencode), "cloud OpenCode row");
-        workspace.pick_model_row(opencode, window, cx);
+        seed_switch(workspace);
+        // The skip notice path calls the same confirmation action as the Switch button.
+        workspace.confirm_agent_switch(cx);
         let switch = match &workspace.view {
             View::Code(view) => view.agent_switch.as_ref().expect("confirmation stays open"),
             _ => panic!("code view"),
@@ -1584,20 +1604,10 @@ fn cloud_opencode_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut
         );
     });
     click(cx, "agent-switch-cancel");
-    workspace.update_in(cx, |workspace, window, cx| {
+    workspace.update_in(cx, |workspace, _, cx| {
         assert!(matches!(&workspace.view, View::Code(view) if view.agent_switch.is_none()));
         assert!(calls.sent("wb_thread_switch_agent").is_empty(), "cancel sends nothing");
-        if let View::Code(view) = &mut workspace.view {
-            view.dock.menu = Some(Menu::Model);
-        }
-        workspace.pick_model_row(
-            LaunchRow {
-                agent: SessionAgent::Opencode,
-                model: Some("anthropic/opus".into()),
-            },
-            window,
-            cx,
-        );
+        seed_switch(workspace);
         assert!(matches!(&workspace.view, View::Code(view) if view.agent_switch.as_ref().is_some_and(|s| !s.busy)));
         workspace.confirm_agent_switch(cx);
         assert!(
