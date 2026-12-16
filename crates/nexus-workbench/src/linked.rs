@@ -192,6 +192,8 @@ pub struct Subsessions {
     /// session's own switch (`ThreadPatch::orchestration`) changes one session later.
     pub on: bool,
     pub first_start: crate::session_choice::Preference,
+    /// Where a subsession runs, for projects that saved no place of their own ("Where new sessions run").
+    pub runs_on: crate::session_choice::StartPlace,
     pub limits: Limits,
     /// The wake-up limit for watched commands in any session on this computer.
     pub watch_notice_limit: crate::WatchNoticeLimit,
@@ -211,6 +213,7 @@ impl Default for Subsessions {
         Subsessions {
             on: true,
             first_start: crate::session_choice::Preference::Ask,
+            runs_on: crate::session_choice::StartPlace::Agent,
             limits: Limits::loop_guard(),
             watch_notice_limit: crate::WatchNoticeLimit::default(),
             cross_agent_off: false,
@@ -520,6 +523,7 @@ impl Workbench {
             config.subsession_agents = subsessions.agents;
             config.subsessions = subsessions.on;
             config.subsessions_first_start = subsessions.first_start;
+            config.subsessions_runs_on = subsessions.runs_on;
             config.watch_notice_limit = subsessions.watch_notice_limit;
             changed
         };
