@@ -6,7 +6,6 @@
 //! summaries, widths, words, fold keys) are plain functions in `inbox_rows.rs`.
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -21,6 +20,7 @@ use crate::code::Block;
 use crate::models::inbox_message::InboxMessage;
 use crate::motion;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// How soon after a state changed its words may still swap in: a frame that draws it late still plays the motion.
 const SWAP_WINDOW_MS: i64 = 600;
@@ -378,7 +378,7 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tip_status(tip)
             .child(disc_stack(&format!("inbox-stack-{key}"), discs, more, spread, palette))
             .into_any_element()
     }
@@ -414,7 +414,6 @@ fn sender_mark(
         return div()
             .id(("inbox-agent", id as u64))
             .flex_none()
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(tag(name, palette))
             .into_any_element();
     }
@@ -422,8 +421,7 @@ fn sender_mark(
         .id(("inbox-agent", id as u64))
         .flex_none()
         .role(Role::Image)
-        .aria_label(name)
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tip_status(tip)
         .child(super::super::model_menu::maker_mark(
             super::super::new_code::agent_maker(agent),
             12.,
@@ -465,7 +463,7 @@ fn inbox_state(message: &InboxMessage, words: &str, hovered: bool, shared: &Shar
         .gap(px(6.))
         .text_size(px(13.))
         .text_color(palette.faint)
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tip_status(tip)
         .child(state_marks(inbox_rows::state_mark(message), palette))
         .when(shared.parts.state_words, |state| {
             state.child(motion::fade_to(

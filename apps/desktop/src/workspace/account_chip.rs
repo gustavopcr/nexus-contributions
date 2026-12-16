@@ -5,7 +5,6 @@
 //! agent with two or more signed-in accounts, so an agent that gains accounts gets it with no change here.
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -19,6 +18,7 @@ use super::{MenuTrigger, Workspace, menu_item_hover};
 use crate::motion::{self, TweenExt as _};
 use crate::pages::subscriptions::{self, LOW_LEFT};
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// Wide enough for a long work email beside its plan, and two meters under it.
 const MENU_WIDTH: f32 = 320.;
@@ -142,9 +142,8 @@ impl Workspace {
             .hover(|style| style.text_color(palette.foreground))
             .when(open, |chip| chip.bg(palette.menu_hover).text_color(palette.foreground))
             .aria_label(tip.clone())
-            .when(!open, |chip| {
-                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            // The donut and its number show usage without words: kind 4.
+            .when(!open, |chip| chip.tip_status(tip.clone()))
             .menu_trigger(
                 open,
                 cx,

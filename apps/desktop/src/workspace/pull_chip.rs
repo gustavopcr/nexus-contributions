@@ -10,7 +10,6 @@
 
 use crate::workspace::overlay::{Overlay, OverlaySlot};
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -24,6 +23,7 @@ use super::TopPanel;
 use super::git_panel::{popover, submit_button};
 use crate::code::CodeSession;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 use crate::workspace::code_dock::{menu_box, menu_item_hover};
 use crate::workspace::pull_stack::{Density, Pick, pull_list, pull_strip, stack_callout, word_color};
 use crate::workspace::session_menu::{pull_color, pull_icon};
@@ -142,20 +142,13 @@ impl Workspace {
                     .bg(palette.selected)
                     .child(glyph(Lucide::GitPullRequest, palette.faint).size(px(13.)))
                     .child(div().w(px(28.)).h(px(8.)).rounded(px(4.)).bg(palette.hover))
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(format!("Looking for this branch's {word}")).build(window, cx)
-                    })
+                    .tip_status(format!("Looking for this branch's {word}"))
                     .into_any_element(),
             );
         }
         let id = session.id.clone();
         let short = if word == "merge request" { "Open MR" } else { "Open PR" };
         let open = matches!(&self.pr_form, Some(form) if form.id == id);
-        let tip: SharedString = format!(
-            "Commit, push {} and open a {word}",
-            session.branch.as_deref().unwrap_or("the branch")
-        )
-        .into();
         Some(
             h_flex()
                 .id("code-open-pull-request")
@@ -171,9 +164,6 @@ impl Workspace {
                 .hover(|style| style.bg(palette.hover))
                 .child(glyph(Lucide::GitPullRequest, palette.icon).size(px(13.)))
                 .child(short)
-                .when(!open, |button| {
-                    button.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
                 .menu_trigger(
                     open,
                     cx,
@@ -208,11 +198,6 @@ impl Workspace {
         } else {
             Host::GitHub
         };
-        let tip: SharedString = if session.review {
-            format!("Reviewing {url}").into()
-        } else {
-            url.clone().into()
-        };
         let id = session.id.clone();
         h_flex()
             .id("code-pull-request")
@@ -229,7 +214,6 @@ impl Workspace {
             .child(glyph(Lucide::GitPullRequest, palette.icon).size(px(13.)))
             .child(number.map_or_else(|| host.request_title().to_string(), |number| host.reference(number)))
             .child(glyph(Lucide::ArrowUpRight, palette.muted).size(px(12.)))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if crate::pull_page::has_page(&url) {
                     this.open_pull(&id, window, cx);
@@ -256,10 +240,6 @@ impl Workspace {
         let (word, tone) = chip::word(&shown);
         let others = pulls.iter().filter(|pull| pull.url != shown.url).count();
         let strip = pull_strip(&pulls, &shown.url, palette);
-        let tip: SharedString = match stack::count_line(&pulls) {
-            Some(count) => format!("{} ({count})", shown.title).into(),
-            None => shown.title.clone().into(),
-        };
         let chip = h_flex()
             .id("code-pull-chip")
             .flex_none()
@@ -297,9 +277,6 @@ impl Workspace {
                     Some(strip) => more.child(strip),
                     None => more.child(format!("+{others}")),
                 })
-            })
-            .when(!open, |chip| {
-                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
             .menu_trigger(
                 open,
@@ -459,9 +436,7 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|style| menu_item_hover(style, palette))
                             .child(glyph(Lucide::ArrowUpRight, palette.muted).size(px(14.)))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!("Open on {}", host.name())).build(window, cx)
-                            })
+                            .tip_icon(format!("Open on {}", host.name()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.overlay.close_code_top();
                                 crate::external_link::open(&out, cx);

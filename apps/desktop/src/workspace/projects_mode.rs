@@ -8,7 +8,6 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -165,7 +164,7 @@ pub(super) enum Chip {
 }
 
 /// A project row's setup status chip. Verifying is an arc and a word; Failed a red dot and a word on a faint red
-/// fill. Hover says what it means; a click opens the page on Setup. Nothing shows until the status is read, and
+/// fill. A click opens the page on Setup. Nothing shows until the status is read, and
 /// nothing shows in Local mode.
 ///
 /// Only a project's own saved script shows a chip (`chip_of`): a project with none runs the Nexus default and is
@@ -178,7 +177,6 @@ pub(super) fn status_slot(link: Option<CloudLink>, palette: Palette) -> Option<A
     let id = SharedString::from(format!("project-status-{}", link.row));
     let setup = link.setup?;
     let status = chip_of(&setup)?;
-    let tip = chip_tip(&setup);
     let mark_id = format!("project-setup-{}", link.row);
     let chip = h_flex()
         .id(id)
@@ -207,8 +205,7 @@ pub(super) fn status_slot(link: Option<CloudLink>, palette: Palette) -> Option<A
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             (link.open)(Tab::Setup, window, cx);
-        })
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        });
     Some(chip.into_any_element())
 }
 
@@ -238,26 +235,6 @@ fn chip_key(chip: Chip) -> &'static str {
         Chip::Verifying => "verifying",
         Chip::Failed => "failed",
     }
-}
-
-/// What a chip's hover says. New cloud sessions run the latest saved version, so a failed one fails their setup too.
-pub(super) fn chip_tip(setup: &Setup) -> SharedString {
-    let current = setup.current_version.map_or_else(
-        || "The setup script".to_string(),
-        |version| format!("Setup version {version}"),
-    );
-    let line = match setup.status {
-        Some(SetupStatus::Failed) => {
-            let step = setup
-                .failed_step
-                .as_deref()
-                .map(|step| format!(" at {step}"))
-                .unwrap_or_default();
-            format!("{current} failed{step}. New cloud sessions run it, so their setup fails too.")
-        }
-        _ => format!("{current} is being checked on a clean cloud machine."),
-    };
-    format!("{line} Click to open Setup.").into()
 }
 
 /// The quiet line under unavailable parts: an info icon and muted text, no button, as the team sessions' line. A menu

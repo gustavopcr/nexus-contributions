@@ -2,7 +2,6 @@
 //! one-row note under the where line, and the Cloud row's closed note.
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -10,9 +9,11 @@ use nexus_desktop_models::effort::EFFORTS;
 use nexus_desktop_ui::buttons::glyph;
 use nexus_desktop_ui::motion::{self, TweenExt as _};
 use nexus_desktop_ui::palette::Palette;
+use nexus_desktop_ui::tooltip::{self, Tip as _};
 use nexus_workbench::event::Effort;
 
-/// A chip of the where line: an icon, a value and, when it opens a menu, a chevron. The label truncates, its tooltip has it whole.
+/// A chip of the where line: an icon, a value and, when it opens a menu, a chevron. The label truncates, and its
+/// tooltip has it whole only then.
 pub fn context_chip(
     id: &'static str,
     icon: Lucide,
@@ -67,11 +68,18 @@ pub fn where_chip(
             Role::Label
         })
         .aria_label(label.clone())
-        .tooltip({
-            let label = label.clone();
-            move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+        .map(|chip| {
+            if icon_only {
+                chip.tip_icon(label)
+            } else {
+                chip.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(tooltip::truncated(SharedString::from(format!("{id}-label")), label)),
+                )
+            }
         })
-        .when(!icon_only, |chip| chip.child(div().min_w_0().truncate().child(label)))
         .when(open.is_some(), |chip| {
             chip.cursor_pointer().hover(|style| style.bg(palette.hover))
         })

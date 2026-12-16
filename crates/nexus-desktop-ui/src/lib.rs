@@ -50,5 +50,6 @@ pub mod snooze;
 pub mod title_bar;
 pub mod title_fade;
 pub mod tokens;
+pub mod tooltip;
 pub mod where_fit;
 pub mod zoom;

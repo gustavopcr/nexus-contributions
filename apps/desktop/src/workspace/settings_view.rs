@@ -17,6 +17,7 @@ use crate::palette::Palette;
 use crate::settings::{
     ApiToken, ChannelPreferences, ChannelSetting, GROUPS, MonthReport, MonthReportPreference, NewToken,
 };
+use crate::ui::tooltip::Tip as _;
 use nexus_desktop_core::org_locks::LockedSetting;
 
 // The theme cards live beside this file, so the Appearance section stays one call here.
@@ -1142,12 +1143,7 @@ fn locked_state(id: String, on: bool, palette: Palette) -> Stateful<Div> {
         .text_color(palette.faint)
         .child(glyph(Lucide::Lock, palette.faint).size(px(12.)))
         .child(if on { "On" } else { "Off" })
-        .tooltip(|window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(
-                "Nexus always sends this group's required notices, such as a security change",
-            )
-            .build(window, cx)
-        })
+        .tip_disabled("Nexus always sends this group's required notices, such as a security change")
 }
 
 /// The install ID under "Send usage data", with Copy: a person quotes it to have their data deleted (PRIVACY.md, "Your

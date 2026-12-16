@@ -6,9 +6,6 @@ use chrono::{DateTime, TimeZone};
 
 use crate::event::{LimitStop, ThreadStatus};
 
-/// The tooltip on "Continue at reset".
-pub const SCHEDULE_HINT: &str = "Nexus sends Continue when the limit resets, while this computer is on.";
-
 /// The stop shows while nothing runs: a message, or Continue now, clears it in the core.
 pub fn shown(limited: Option<LimitStop>, status: ThreadStatus) -> Option<LimitStop> {
     let busy = matches!(

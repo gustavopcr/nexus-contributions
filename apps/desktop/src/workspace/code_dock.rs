@@ -34,6 +34,7 @@ use crate::motion;
 use crate::palette::Palette;
 pub(super) use crate::ui::buttons::small_icon_button as icon_button;
 pub(super) use crate::ui::menu::menu_layer;
+use crate::ui::tooltip::Tip as _;
 
 pub(super) use crate::agents::agent_name;
 pub(crate) use crate::agents::modes::permission_copy;
@@ -773,9 +774,6 @@ impl Workspace {
                     false,
                     palette,
                 )
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(limit_stop::SCHEDULE_HINT).build(window, cx)
-                })
             } else {
                 action_button("limit-schedule", None, tr("Turn off"), false, palette)
             };
@@ -845,9 +843,7 @@ impl Workspace {
             .child(
                 queue_actions(ON_QUEUE_LINE).child(
                     icon_button(("queued-command-take-back", id), Lucide::X, palette)
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tr("Take back")).build(window, cx)
-                        })
+                        .tip_icon(tr("Take back"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.take_back_command(id, cx);
                             this.focus_composer(window, cx);
@@ -862,17 +858,9 @@ impl Workspace {
         let still = rewriting.is_none() && !cx.has_active_drag();
         let open = |row: QueueRow, text: &str| still && view.dock.hovered == Some(row) && queue_opens(text);
         let mut any_open = false;
-        let agent: SharedString = self
-            .code_session()
-            .map(|session| nexus_workbench::driver::label(session.agent).into())
-            .unwrap_or_else(|| tr("The agent"));
-        let next_step: SharedString = tr("Sent: {agent} reads it at its next step")
-            .replace("{agent}", &agent)
-            .into();
         let sent_rows: Vec<AnyElement> = sent
             .iter()
             .map(|message| {
-                let tip = next_step.clone();
                 let row = QueueRow::Sent(message.seq);
                 let opened = open(row, &message.text);
                 any_open |= opened;
@@ -883,7 +871,6 @@ impl Workspace {
                     palette,
                 )
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(row, *hovered, cx)))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .into_any_element()
             })
             .collect();
@@ -899,9 +886,7 @@ impl Workspace {
                     return super::queued_edit::editing_row(("queued", ix), classic, palette)
                         .child(
                             icon_button(("queued-edit-cancel", ix), Lucide::X, palette)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tr("Cancel the edit")).build(window, cx)
-                                })
+                                .aria_label(tr("Cancel the edit"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_queued_edit(window, cx);
                                 })),
@@ -927,15 +912,10 @@ impl Workspace {
                 }
                 let (steer, cancel, edit) = (thread.clone(), thread.clone(), text.to_string());
                 let acting = view.dock.acting.contains(&seq);
-                let send_now: SharedString = tr("Send now: {agent} reads it at its next step")
-                    .replace("{agent}", &agent)
-                    .into();
                 // A queue of two or more reorders: drag a row's grip onto another row.
                 let drag = (queued.len() > 1 && !acting).then(|| {
                     let drag = QueuedDrag::new(thread.clone(), seq, queue_line(text).into(), palette);
-                    grip(("queued-grip", ix), drag, palette).tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tr("Drag to reorder")).build(window, cx)
-                    })
+                    grip(("queued-grip", ix), drag, palette).tip_icon(tr("Drag to reorder"))
                 });
                 let target = palette.hover;
                 let fresh = view.dock.fresh == Some(seq);
@@ -950,66 +930,59 @@ impl Workspace {
                         .cursor_text()
                         .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(seq, &rewrite, window, cx)))
                 });
-                let row = on_queue_row(("queued", ix), words, drag, palette)
-                    .debug_selector(move || format!("queued-row-{seq}"))
-                    .on_hover(
-                        cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(hover, *hovered, cx)),
-                    )
-                    .when(acting, |row| row.opacity(0.5))
-                    // The row a drop would land on lights up; the dragged row itself does not.
-                    .drag_over::<QueuedDrag>(move |style, drag, _, _| {
-                        if drag.seq() == seq {
-                            style
-                        } else {
-                            style.rounded(px(8.)).bg(target)
-                        }
-                    })
-                    .on_drop(cx.listener(move |this, drag: &QueuedDrag, _, cx| this.drop_queued(drag, seq, cx)))
-                    .child(
-                        queue_actions(ON_QUEUE_LINE)
-                            .child(
-                                text_button(("queued-steer", ix), tr("Send now"), false, palette)
-                                    .tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(send_now.clone()).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.begin_queue_action(seq) {
-                                            return;
-                                        }
-                                        if let Some(runs) = this.runs(&steer) {
-                                            runs.queue_steer(steer.clone(), seq);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button(("queued-edit", ix), Lucide::Pencil, palette)
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr("Edit")).build(window, cx)
-                                    })
-                                    .on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.edit_queued(seq, &edit, window, cx)
+                let row =
+                    on_queue_row(("queued", ix), words, drag, palette)
+                        .debug_selector(move || format!("queued-row-{seq}"))
+                        .on_hover(
+                            cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(hover, *hovered, cx)),
+                        )
+                        .when(acting, |row| row.opacity(0.5))
+                        // The row a drop would land on lights up; the dragged row itself does not.
+                        .drag_over::<QueuedDrag>(move |style, drag, _, _| {
+                            if drag.seq() == seq {
+                                style
+                            } else {
+                                style.rounded(px(8.)).bg(target)
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, drag: &QueuedDrag, _, cx| this.drop_queued(drag, seq, cx)))
+                        .child(
+                            queue_actions(ON_QUEUE_LINE)
+                                .child(
+                                    text_button(("queued-steer", ix), tr("Send now"), false, palette).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            if !this.begin_queue_action(seq) {
+                                                return;
+                                            }
+                                            if let Some(runs) = this.runs(&steer) {
+                                                runs.queue_steer(steer.clone(), seq);
+                                            }
+                                            cx.notify();
                                         }),
                                     ),
-                            )
-                            .child(
-                                icon_button(("queued-take-back", ix), Lucide::X, palette)
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr("Take back")).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !this.begin_queue_action(seq) {
-                                            return;
-                                        }
-                                        if let Some(runs) = this.runs(&cancel) {
-                                            runs.queue_cancel(cancel.clone(), seq);
-                                        }
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                                )
+                                .child(
+                                    icon_button(("queued-edit", ix), Lucide::Pencil, palette)
+                                        .tip_icon(tr("Edit"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.edit_queued(seq, &edit, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    icon_button(("queued-take-back", ix), Lucide::X, palette)
+                                        .tip_icon(tr("Take back"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !this.begin_queue_action(seq) {
+                                                return;
+                                            }
+                                            if let Some(runs) = this.runs(&cancel) {
+                                                runs.queue_cancel(cancel.clone(), seq);
+                                            }
+                                            this.focus_composer(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
                 // A rewrite just saved: the row's new words fade in once (`motion::fade_in`, `motion::UI`).
                 if fresh {
                     motion::fade_in(row, ("queued-fresh", seq as u64)).into_any_element()
@@ -1108,6 +1081,7 @@ impl Workspace {
         };
         // The effort chip is hidden for a model without effort, unless Fast still lives in its menu.
         let show_effort = !efforts.is_empty() || fast;
+        let icons = self.composer.state(cx).layout.control_icons;
         let open = view.dock.menu;
         // As a new session's: "Opus 5.5 High", the model bright and the effort faint, no chevrons.
         h_flex()
@@ -1128,14 +1102,12 @@ impl Workspace {
                         )
                         .min_w_0()
                         .flex_shrink(1.)
-                        .when(shown.waiting_model, |chip| chip.opacity(0.6))
-                        .tooltip(move |window, cx| {
-                            let text = if shown.waiting_model {
-                                format!("{model_label}. {}", nexus_workbench::picker_values::APPLIES_LATER)
-                            } else {
-                                model_label.to_string()
-                            };
-                            gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                        // Dimmed, the chip says without words that the model applies later: the tooltip names it.
+                        .when(shown.waiting_model, |chip| {
+                            chip.opacity(0.6).tip_status(format!(
+                                "{model_label}. {}",
+                                nexus_workbench::picker_values::APPLIES_LATER
+                            ))
                         })
                         .menu_trigger(
                             open == Some(Menu::Model),
@@ -1169,23 +1141,19 @@ impl Workspace {
                                 "code-effort-chip",
                                 effort_label.clone(),
                                 open == Some(Menu::Effort),
-                                self.composer.state(cx).layout.control_icons,
+                                icons,
                                 Lucide::Brain,
                                 palette,
                             )
-                            .when(shown.waiting_effort, |chip| chip.opacity(0.6))
-                            .tooltip({
-                                let text = if shown.waiting_effort {
-                                    format!(
-                                        "Effort · {effort_label}. {}",
-                                        nexus_workbench::picker_values::APPLIES_LATER
-                                    )
-                                } else {
-                                    format!("Effort · {effort_label}")
-                                };
-                                move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                                }
+                            // Dimmed: the effort applies later (a status). As the brain alone: its name (an icon).
+                            .when(shown.waiting_effort, |chip| {
+                                chip.opacity(0.6).tip_status(format!(
+                                    "Effort · {effort_label}. {}",
+                                    nexus_workbench::picker_values::APPLIES_LATER
+                                ))
+                            })
+                            .when(!shown.waiting_effort && icons, |chip| {
+                                chip.tip_icon(format!("Effort · {effort_label}"))
                             })
                             .menu_trigger(
                                 open == Some(Menu::Effort),
@@ -1645,25 +1613,12 @@ impl Workspace {
                         .child(
                             answer_button("plan-keep", KEEP_PLANNING, false, true, palette)
                                 .border_color(gpui_kit::transparent_black())
-                                .tooltip({
-                                    let text = tr("{name} stops and waits; what you typed goes with it")
-                                        .replace("{name}", &name);
-                                    move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                                    }
-                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.keep_planning(window, cx))),
                         )
                         .child(
                             text_button("plan-elsewhere", "Implement in a new session", false, palette)
                                 .ml_auto()
                                 .when(plan.trim().is_empty(), |button| button.opacity(0.4))
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Start a new session on this plan, in auto-accept edits",
-                                    )
-                                    .build(window, cx)
-                                })
                                 .when(!plan.trim().is_empty(), |button| {
                                     button.on_click(
                                         cx.listener(|this, _, window, cx| this.implement_in_new_session(window, cx)),
@@ -1674,13 +1629,6 @@ impl Workspace {
                     row = row
                         .child(
                             answer_button("plan-keep", tr("Keep planning"), false, true, palette)
-                                .tooltip({
-                                    let text = tr("{name} stops and waits; what you typed goes with it")
-                                        .replace("{name}", &name);
-                                    move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                                    }
-                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.keep_planning(window, cx))),
                         )
                         .child(
@@ -1691,25 +1639,12 @@ impl Workspace {
                                 !plan.trim().is_empty(),
                                 palette,
                             )
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tr(
-                                    "Start a new session on this plan, in auto-accept edits",
-                                ))
-                                .build(window, cx)
-                            })
                             .on_click(cx.listener(|this, _, window, cx| this.implement_in_new_session(window, cx))),
                         )
                         .child(
-                            answer_button("plan-implement", tr("Implement"), true, true, palette)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tr(
-                                        "Approve the plan and let it edit files (auto-accept edits)",
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.implement_plan(PermissionMode::AcceptEdits, cx)),
-                                ),
+                            answer_button("plan-implement", tr("Implement"), true, true, palette).on_click(
+                                cx.listener(|this, _, _, cx| this.implement_plan(PermissionMode::AcceptEdits, cx)),
+                            ),
                         );
                 }
                 row

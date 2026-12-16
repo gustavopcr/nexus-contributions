@@ -4,7 +4,6 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -31,13 +30,6 @@ pub fn agent_row(
     inspect: impl Click,
     toggle: impl Click,
 ) -> Stateful<Div> {
-    let tip: SharedString = [Some(row.title.as_str()), row.role.as_deref(), row.prompt.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into();
     let title = row
         .title
         .lines()
@@ -47,6 +39,7 @@ pub fn agent_row(
         .to_string();
     let row_id: SharedString = format!("agent-{}", row.call_id).into();
     let inspect_id: SharedString = format!("inspect-agent-{}", row.call_id).into();
+    let title_id: SharedString = format!("agent-title-{}", row.call_id).into();
     let word = |color: Hsla, text: SharedString| div().flex_none().whitespace_nowrap().text_color(color).child(text);
     h_flex()
         .id(row_id)
@@ -72,7 +65,7 @@ pub fn agent_row(
                 .min_w(px(0.))
                 .truncate()
                 .text_color(palette.foreground)
-                .child(title),
+                .child(nexus_desktop_ui::tooltip::truncated(title_id, title)),
         )
         .when(row.status == AgentStatus::Needs, |line| {
             line.child(word(palette.foreground, row.state_word().into()))
@@ -107,7 +100,6 @@ pub fn agent_row(
                 .on_click(inspect),
         )
         .child(disclosure("disclosure", open, palette.faint))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .on_click(toggle)
 }
 

@@ -12,8 +12,8 @@ use crate::code::{Mark, group_split, more_line};
 use crate::motion::{self, RingArc, Tween, TweenExt as _};
 use crate::palette::Palette;
 use crate::ui::format::elapsed_clock;
+use crate::ui::tooltip::Tip as _;
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 
@@ -98,16 +98,18 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let crew = self.crew()?;
         let mut pill = pill(crew)?;
-        let tip: SharedString = if words {
-            crate::key_bindings::with_hint("Show them in the side pane", Tool::Agents.shortcut_id()).into()
-        } else {
-            let tip = crate::key_bindings::with_hint(
-                &format!("{}: show them in the side pane", pill.label),
-                Tool::Agents.shortcut_id(),
+        // The words need no tooltip. The count alone is a status without words: the tooltip says what it counts.
+        let mut tip: Option<SharedString> = None;
+        if !words {
+            tip = Some(
+                crate::key_bindings::with_hint(
+                    &format!("{}: show them in the side pane", pill.label),
+                    Tool::Agents.shortcut_id(),
+                )
+                .into(),
             );
             pill.label = short_count(&crew.counts).to_string();
-            tip.into()
-        };
+        }
         let icon = if pill.running {
             Icon::new(Lucide::LoaderCircle)
                 .size(px(12.))
@@ -143,7 +145,7 @@ impl Workspace {
                 })
                 .cursor_pointer()
                 .hover(|style| style.bg(palette.selected).text_color(palette.foreground))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when_some(tip, |pill, tip| pill.tip_status(tip))
                 .on_click(cx.listener(|this, _, window, cx| this.pick_tool(Tool::Agents, window, cx)))
                 .child(icon)
                 .child(pill.label)
@@ -410,7 +412,6 @@ impl Workspace {
                     palette.hover,
                     8.,
                 ))
-                .tooltip(|window, cx| Tooltip::new("Show sub-agents").build(window, cx))
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if let Some(line) = this.crew_line_mut(&hover, cx)
@@ -517,7 +518,7 @@ impl Workspace {
                                 .cursor_pointer()
                                 .hover(|style| style.bg(palette.selected))
                                 .child(div().size(px(8.)).rounded(px(1.5)).bg(palette.text_2()))
-                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                .tip_icon(tip)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.crew_line_stop(&session, &stop, cx);

@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -17,6 +16,7 @@ use super::project_match::{self, Found};
 use super::{View, Workspace, glyph, menu_item_hover, picker_navigation};
 use crate::cloud::CloudRepo;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// How many GitHub repositories show before "Show all"; the search finds the rest.
 const GITHUB_SHOWN: usize = 8;
@@ -618,7 +618,7 @@ impl Workspace {
                         .justify_center()
                         .cursor_pointer()
                         .hover(|style| menu_item_hover(style, palette))
-                        .tooltip(|window, cx| Tooltip::new("Clear").build(window, cx))
+                        .aria_label("Clear")
                         .child(glyph(Lucide::X, palette.icon).size(px(12.)))
                         .on_click(cx.listener(|this, _, window, cx| this.clear_project_search(window, cx))),
                 )
@@ -921,13 +921,7 @@ pub(super) fn pick_row(
                         .into_iter()
                         .map(|(icon, _)| glyph(icon, palette.faint).size(px(13.))),
                 )
-                .child(
-                    div()
-                        .id(badge_id)
-                        .absolute()
-                        .inset_0()
-                        .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx)),
-                )
+                .child(div().id(badge_id).absolute().inset_0().tip_status(names))
         }
         Badge::GitHub { private, age } => div()
             .gap(px(4.))

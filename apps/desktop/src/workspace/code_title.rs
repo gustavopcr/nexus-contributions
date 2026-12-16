@@ -32,7 +32,6 @@ use crate::workspace::menu_item_hover;
 use crate::workspace::overlay::{Overlay, OverlaySlot};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::h_flex;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -41,6 +40,7 @@ use crate::code::{self, Aside, CodeSession, Status};
 use crate::i18n::tr;
 use crate::motion;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// The top bar menu's own rows, for the session menu to place in its groups (`session_menu.rs`).
 pub(super) struct TitleItems {
@@ -372,12 +372,12 @@ impl Workspace {
                         .max_w(px(step.branch_max()))
                         .truncate()
                         .font_family("Geist Mono")
-                        .child(label),
+                        .child(crate::ui::tooltip::truncated("code-git-branch", label)),
                 )
             })
-            .when(!git_open, |fact| {
-                fact.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            // The branch icon alone needs its name; with the branch's name, the name shows in full when cut.
+            .when(!step.branch_name(), |fact| fact.aria_label(tip.clone()))
+            .when(!git_open && !step.branch_name(), |fact| fact.tip_icon(tip.clone()))
             .menu_trigger(
                 git_open,
                 cx,
@@ -442,12 +442,6 @@ impl Workspace {
             let id = session.id.clone();
             remove_worktree = Some(
                 item("title-remove-worktree", tr("Remove worktree"), at_rest)
-                    .tooltip(|window, cx| {
-                        Tooltip::new(tr(
-                            "Only when nothing would be lost: no uncommitted changes, no unpushed commits",
-                        ))
-                        .build(window, cx)
-                    })
                     .when(at_rest, |row| {
                         row.on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -556,11 +550,12 @@ impl Workspace {
         let tip: SharedString = tr("Runs on {machine}")
             .replace("{machine}", name.as_deref().unwrap_or(code::THIS_COMPUTER))
             .into();
+        // Only the icon alone needs a tooltip; a chip with the machine's name says where it runs.
+        let icon_only = name.is_none() || !step.machine_name();
         let id = session.id.clone();
         let chip = move_menu::machine_chip(icon, name, open, step, palette)
-            .when(!open, |chip| {
-                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            .when(icon_only, |chip| chip.aria_label(tip.clone()))
+            .when(!open && icon_only, |chip| chip.tip_icon(tip.clone()))
             .menu_trigger(
                 open,
                 cx,
