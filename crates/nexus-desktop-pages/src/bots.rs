@@ -34,7 +34,7 @@ mod who_pays;
 use composer::BotComposer;
 pub use pay_strip::{OpenPage, PayLinks};
 use transcript::BotChat;
-pub use who_pays::{BudgetWords, PayFacts};
+pub use who_pays::{BudgetWords, PayFacts, PlanWords};
 
 /// The title row's height, as the other pages' heads.
 const HEAD: f32 = 44.;

@@ -13,6 +13,11 @@ fn claude_bot(pays: BotPays) -> Bot {
     }
 }
 
+/// The strip before the bot's accounts are read.
+fn strip(bot: &Bot, facts: &PayFacts) -> Option<Strip> {
+    super::strip(bot, facts, None)
+}
+
 fn budget(used_share: Option<f32>) -> PayFacts {
     PayFacts {
         plans_allowed: Some(true),
@@ -22,7 +27,36 @@ fn budget(used_share: Option<f32>) -> PayFacts {
             used_share,
             caption: "Your budget".into(),
         }),
+        plan: None,
     }
+}
+
+#[test]
+fn a_plan_bot_shows_this_computers_plan_only_on_the_main_account() {
+    let facts = PayFacts {
+        plan: Some(PlanWords {
+            percent: 85,
+            low: true,
+            detail: "Session 85% used".into(),
+        }),
+        ..budget(Some(0.1))
+    };
+    let bot = claude_bot(BotPays::Plan);
+    let gauge = |picked| super::strip(&bot, &facts, picked).unwrap().gauge;
+    let used = Some(Gauge::Used { percent: 85, low: true });
+    assert_eq!(gauge(None), used, "accounts not read yet: the main one");
+    assert_eq!(gauge(Some("")), used);
+    assert_eq!(
+        gauge(Some("c_1")),
+        Some(Gauge::Empty),
+        "another account has no sign-in here"
+    );
+    let signed_out = super::strip(&bot, &budget(Some(0.1)), Some("")).unwrap();
+    assert_eq!(
+        signed_out.gauge,
+        Some(Gauge::Empty),
+        "no sign-in here: never the budget's number"
+    );
 }
 
 #[test]
@@ -35,7 +69,6 @@ fn a_personal_claude_bot_can_change_who_pays() {
         ..claude_bot(BotPays::Plan)
     };
     assert_eq!(strip(&named, &budget(None)).map(|strip| strip.locked), Some(None));
-    assert_eq!(plan.gauge, Some(Gauge::Empty), "a cloud account's usage is not read");
     let nexus = strip(&claude_bot(BotPays::Credits), &budget(Some(0.5))).expect("a strip");
     assert_eq!((nexus.payer, nexus.locked), (Payer::Budget, None));
     assert_eq!(

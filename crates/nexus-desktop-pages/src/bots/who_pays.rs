@@ -21,13 +21,26 @@ pub(super) const PICK_ONLY: &str = "A bot changes account only when you pick one
 /// The account every cloud machine gets, as Settings › Cloud names it.
 pub(super) const MAIN_ACCOUNT: &str = "Your Claude plan";
 
-/// What the window knows that the bot page cannot read itself. The workspace gives it (`set_pay_facts`).
+/// What the window knows that the bot page cannot read itself. The page reads it through its links (`PayLinks`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PayFacts {
     /// Whether the organization lets work run on a person's plan. None until Gateway answers.
     pub plans_allowed: Option<bool>,
     /// The person's own budget, as the sidebar's card says it. None until read.
     pub budget: Option<BudgetWords>,
+    /// This computer's Claude plan usage, as the session's gauge shows it. None without a sign-in here.
+    pub plan: Option<PlanWords>,
+}
+
+/// This computer's Claude plan usage: the session's gauge, in the same numbers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanWords {
+    /// The 5-hour limit used, in percent.
+    pub percent: i64,
+    /// The tightest limit is low.
+    pub low: bool,
+    /// Each limit and its reset, as the session gauge's hover says it.
+    pub detail: String,
 }
 
 /// The person's own budget in words.
@@ -67,8 +80,9 @@ pub(super) enum Gauge {
     Used { percent: i64, low: bool },
 }
 
-/// The strip for `bot`, or None where the bot runs on the person's own runner and its sign-in pays.
-pub(super) fn strip(bot: &Bot, facts: &PayFacts) -> Option<Strip> {
+/// The strip for `bot`, or None where the bot runs on the person's own runner and its sign-in pays. `picked` is the
+/// account the bot runs on, when read: `""` is the main one.
+pub(super) fn strip(bot: &Bot, facts: &PayFacts, picked: Option<&str>) -> Option<Strip> {
     if bot.runs_on != BotRunsOn::Cloud {
         return None;
     }
@@ -92,8 +106,7 @@ pub(super) fn strip(bot: &Bot, facts: &PayFacts) -> Option<Strip> {
         _ if bot.pays == Some(BotPays::Plan) => Strip {
             payer: Payer::Plan,
             locked: None,
-            // A cloud machine reports no usage for its account (`cloud_accounts.rs`): nothing to show.
-            gauge: Some(Gauge::Empty),
+            gauge: Some(plan_gauge(facts.plan.as_ref(), picked)),
         },
         _ => Strip {
             payer: Payer::Budget,
@@ -102,6 +115,18 @@ pub(super) fn strip(bot: &Bot, facts: &PayFacts) -> Option<Strip> {
         },
     };
     Some(strip)
+}
+
+/// A plan bot's gauge: this computer's Claude plan usage while the bot runs on the main account. Another account has
+/// no sign-in here, so its ring stays empty: never a guess by name.
+pub(super) fn plan_gauge(plan: Option<&PlanWords>, picked: Option<&str>) -> Gauge {
+    match plan {
+        Some(plan) if picked.is_none_or(str::is_empty) => Gauge::Used {
+            percent: plan.percent,
+            low: plan.low,
+        },
+        _ => Gauge::Empty,
+    }
 }
 
 impl Gauge {

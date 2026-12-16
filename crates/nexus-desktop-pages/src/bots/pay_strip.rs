@@ -41,9 +41,17 @@ const MENU_WIDTH: f32 = 260.;
 const GAUGE_WIDTH: f32 = 300.;
 
 impl BotPage {
-    /// Where the strip reads plans and the person's budget, and how its links open Settings.
-    pub fn set_pay_links(&mut self, links: PayLinks) {
+    /// Where the strip reads plans and the person's budget, and how its links open Settings. Reads the bot's accounts
+    /// too: the gauge shows this computer's plan only while the bot runs on the main account.
+    pub fn set_pay_links(&mut self, links: PayLinks, cx: &mut Context<Self>) {
         self.pay.links = Some(links);
+        self.read_accounts(cx);
+    }
+
+    /// The strip for `bot` now.
+    pub(super) fn pay_strip(&self, bot: &Bot, cx: &App) -> Option<Strip> {
+        let picked = self.pay.accounts.as_ref().map(|accounts| accounts.picked.as_str());
+        who_pays::strip(bot, &self.pay_facts(cx), picked)
     }
 
     /// What the window knows now about plans and the person's budget. Nothing known without links.
@@ -145,8 +153,7 @@ impl BotPage {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let facts = self.pay_facts(cx);
-        let strip = who_pays::strip(bot, &facts)?;
+        let strip = self.pay_strip(bot, cx)?;
         let saving = matches!(
             self.bots.read(cx).saving(&self.id),
             nexus_desktop_models::bots::WriteState::Sending
@@ -256,7 +263,16 @@ impl BotPage {
     /// The plan's accounts: the one the bot runs on is checked; a click picks another for its next run.
     fn render_accounts(&self, body: Stateful<Div>, palette: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let rows = self.pay.accounts.as_ref().map(who_pays::account_rows);
-        let body = body.child(menu_label("This bot runs on", palette));
+        // The main account's usage, as the session gauge's hover says it. Another account has no sign-in here.
+        let picked_main = self
+            .pay
+            .accounts
+            .as_ref()
+            .is_none_or(|accounts| accounts.picked.is_empty());
+        let detail = self.pay_facts(cx).plan.filter(|_| picked_main).map(|plan| plan.detail);
+        let body = body
+            .children(detail.map(|detail| note(detail, palette).px(px(10.)).py(px(6.))))
+            .child(menu_label("This bot runs on", palette));
         let body = match rows.as_deref() {
             None => body.child(note("Reading your accounts…", palette).px(px(10.)).py(px(6.))),
             Some([]) => body.child(
