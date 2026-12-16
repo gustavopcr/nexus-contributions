@@ -50,6 +50,7 @@ pub mod cli_log;
 pub mod clone;
 pub mod cloud_agent;
 pub mod cloud_setup;
+pub mod cloud_start;
 pub mod codex;
 mod codex_computer_use;
 pub mod default_setup;
