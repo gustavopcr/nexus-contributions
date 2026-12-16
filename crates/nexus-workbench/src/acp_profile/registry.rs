@@ -27,6 +27,7 @@ struct Entry {
     target: Option<PathBuf>,
     approval: Option<Declaration>,
     fingerprint: Option<[u8; 32]>,
+    pending_invalidation: bool,
 }
 
 impl Entry {
@@ -37,28 +38,8 @@ impl Entry {
             target: None,
             approval: None,
             fingerprint: None,
+            pending_invalidation: false,
         }
-    }
-
-    fn invalidate(&mut self) {
-        self.revision = Uuid::new_v4();
-        self.approval = None;
-        self.fingerprint = None;
-    }
-
-    // Track observed changes even while the first approval dialog is open.
-    fn current(&mut self) -> Result<Declaration, &'static str> {
-        let current = self.local.declaration()?;
-        if self.target.as_ref().is_some_and(|target| *target != current.resolved)
-            || self
-                .fingerprint
-                .is_some_and(|old| old != fingerprint(&self.local, &current))
-        {
-            self.invalidate();
-        }
-        self.target = Some(current.resolved.clone());
-        policy::executable(&current.resolved)?;
-        Ok(current)
     }
 }
 
@@ -161,13 +142,9 @@ impl Profiles {
     }
 
     pub fn revoke(&mut self, id: ProfileId, scope: LocalScope) -> Result<(), &'static str> {
-        let old = self.entry_mut(id, scope)?.revision;
-        let entry = self.entries.get_mut(&id).expect("checked entry");
-        entry.invalidate();
-        if let Some(storage) = &self.storage {
-            storage.change(id, old, Some(entry))?;
-        }
-        Ok(())
+        self.check_scope(scope)?;
+        let entry = self.entries.get_mut(&id).ok_or("Unknown profile.")?;
+        Self::save_approval(self.storage.as_ref(), id, entry, None)
     }
 
     /// Resolve off the UI thread. No command runs during review or approval.
@@ -196,15 +173,8 @@ impl Profiles {
         if review.revision != entry.revision || review.declaration != current {
             return Err(stale);
         }
-        let old = entry.revision;
-        entry.invalidate();
-        entry.fingerprint = Some(fingerprint(&entry.local, &review.declaration));
-        if let Some(storage) = &self.storage
-            && let Err(error) = storage.change(id, old, Some(entry))
-        {
-            entry.invalidate();
-            return Err(error);
-        }
+        let value = fingerprint(&entry.local, &review.declaration);
+        Self::save_approval(self.storage.as_ref(), id, entry, Some(value))?;
         entry.approval = Some(review.declaration);
         Ok(())
     }
@@ -220,7 +190,9 @@ impl Profiles {
     pub fn resolve(&mut self, id: ProfileId, scope: LocalScope) -> Option<ApprovedProfile<'_>> {
         self.check_scope(scope).ok()?;
         let entry = self.entries.get_mut(&id)?;
-        entry.fingerprint?;
+        if entry.fingerprint.is_none() && !entry.pending_invalidation {
+            return None;
+        }
         let current = Self::check_current(self.storage.as_ref(), id, entry).ok()?;
         entry.fingerprint?;
         entry.approval = Some(current);
@@ -231,17 +203,47 @@ impl Profiles {
             declaration: entry.approval.as_ref()?,
         })
     }
+    fn save_approval(
+        storage: Option<&Storage>,
+        id: ProfileId,
+        entry: &mut Entry,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<(), &'static str> {
+        let old_revision = entry.revision;
+        let old_fingerprint = entry.fingerprint;
+        entry.revision = Uuid::new_v4();
+        entry.fingerprint = fingerprint;
+        entry.approval = None;
+        if let Some(store) = storage
+            && let Err(error) = store.change(id, old_revision, Some(entry))
+        {
+            // Keep the persisted comparison key for the retry, while refusing launch and old reviews.
+            entry.revision = old_revision;
+            entry.fingerprint = old_fingerprint;
+            entry.pending_invalidation = true;
+            return Err(error);
+        }
+        entry.pending_invalidation = false;
+        Ok(())
+    }
+
     fn check_current(storage: Option<&Storage>, id: ProfileId, entry: &mut Entry) -> Result<Declaration, &'static str> {
-        let old = entry.revision;
         if storage.is_some_and(|store| !store.current(id, entry)) {
             return Err("Reload the local ACP profile before using it.");
         }
-        let current = entry.current();
-        if old != entry.revision
-            && let Some(store) = storage
-        {
-            store.change(id, old, Some(entry))?;
+        if entry.pending_invalidation {
+            Self::save_approval(storage, id, entry, None)?;
         }
-        current
+        let current = entry.local.declaration()?;
+        let changed = entry.target.as_ref().is_some_and(|target| *target != current.resolved)
+            || entry
+                .fingerprint
+                .is_some_and(|old| old != fingerprint(&entry.local, &current));
+        entry.target = Some(current.resolved.clone());
+        if changed {
+            Self::save_approval(storage, id, entry, None)?;
+        }
+        policy::executable(&current.resolved)?;
+        Ok(current)
     }
 }

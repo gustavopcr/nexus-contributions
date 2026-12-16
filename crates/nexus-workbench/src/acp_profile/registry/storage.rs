@@ -100,7 +100,7 @@ impl Storage {
                 self.owner.installation.as_bytes(),
                 self.owner.user.as_bytes(),
                 id.to_string(),
-                entry.local.profile().portable_json(),
+                entry.local.profile().persisted_json()?,
                 entry.revision.as_bytes()
             ],
         )
@@ -120,7 +120,7 @@ impl Storage {
                     self.owner.user.as_bytes(),
                     id.to_string(),
                     old.as_bytes(),
-                    entry.local.profile().portable_json(),
+                    entry.local.profile().persisted_json()?,
                     entry.revision.as_bytes(),
                     entry.fingerprint.as_ref().map(<[u8; 32]>::as_slice)
                 ],
@@ -271,3 +271,6 @@ fn local_approval_survives_restart_and_stale_registries_lose_access() {
         .expect("remove the revoked profile");
     assert!(load("org", owner).get(id, owner).is_none());
 }
+
+#[cfg(all(test, unix))]
+mod write_tests;
