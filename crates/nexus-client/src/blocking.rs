@@ -2,8 +2,7 @@
 //! decoding as the async [`crate::Client`], on reqwest's blocking client.
 
 use std::io::Read;
-#[cfg(not(test))]
-use std::thread::sleep as sleep_for_hold;
+use std::time::Duration;
 
 use reqwest::blocking::{Client as Http, Response};
 use reqwest::{Method, StatusCode};
@@ -12,8 +11,6 @@ use serde_json::Value;
 use crate::client::{ClientOptions, attempts, is_read, retry_answer, retry_delay, retry_transport};
 use crate::error::{Error, Result, Transport, failed_answer, failed_answer_after, parse_answer, transport};
 use crate::etag::{Etags, needs_if_match, read_path};
-#[cfg(test)]
-use crate::rate_limit::sleep_for_hold;
 use crate::rate_limit::{Hold, LIMITED_RETRIES};
 use crate::sse::{ChatOutcome, ChatStream, Decoder};
 
@@ -85,6 +82,12 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_hold(mut self, hold: Hold) -> Self {
+        self.hold = hold;
+        self
+    }
+
     /// The `If-Match` an edit of an editable resource carries (`etag.rs`): the version last read, or read now.
     fn if_match(&self, method: &Method, path: &str) -> Option<String> {
         if !needs_if_match(method, path) {
@@ -141,16 +144,17 @@ impl Client {
     /// One HTTP exchange; a read, or (with idempotency) a write that carries a key, is retried safely. An edit of an
     /// editable resource carries `If-Match` (`etag.rs`). Answers the status and body.
     pub fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(StatusCode, String)> {
-        self.exchange(method, path, body)
+        self.exchange(method, path, body, std::thread::sleep)
             .map(|(status, text, _retry_after)| (status, text))
     }
 
     /// [`Client::send`], also answering the last answer's `Retry-After`.
-    fn exchange(
+    pub(crate) fn exchange(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
+        sleep_for_hold: impl Fn(Duration),
     ) -> Result<(StatusCode, String, Option<String>)> {
         let read = is_read(&method);
         let key = (!read && self.options.idempotency).then(|| uuid::Uuid::new_v4().to_string());
@@ -163,9 +167,7 @@ impl Client {
         let mut attempt = 0;
         let mut limited = 0;
         loop {
-            while let Some(left) = self.hold.left() {
-                sleep_for_hold(left);
-            }
+            self.hold.wait_blocking(&sleep_for_hold);
             let mut request = self.request(&method, path, body, key.as_deref());
             if let Some(etag) = &if_match {
                 request = request.header("if-match", etag);
@@ -214,7 +216,7 @@ impl Client {
     }
 
     pub fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let (status, text, retry_after) = self.exchange(method, path, body.as_ref())?;
+        let (status, text, retry_after) = self.exchange(method, path, body.as_ref(), std::thread::sleep)?;
         if !status.is_success() {
             return Err(failed_answer_after(status.as_u16(), &text, retry_after.as_deref()).into());
         }
