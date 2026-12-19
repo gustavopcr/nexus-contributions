@@ -25,6 +25,12 @@ fn stands(path: &str) -> Option<Duration> {
     SHARED.iter().find(|(shared, _)| *shared == path).map(|(_, time)| *time)
 }
 
+/// Whether a write answering `status` drops the shared answer: a success changed the resource, and a 412 means the
+/// caller's version is stale.
+fn invalidates(status: u16) -> bool {
+    (200..300).contains(&status) || status == 412
+}
+
 /// One shared path of one credential: the answer kept, and the one read out at a time.
 #[derive(Debug, Default)]
 struct Slot {
@@ -111,7 +117,7 @@ impl SharedReads {
 
     /// A successful write changes the resource. A 412 means the caller's version is stale.
     pub(crate) fn wrote(&self, path: &str, status: u16) {
-        if stands(path).is_none() || !matches!(status, 200..=299 | 412) {
+        if stands(path).is_none() || !invalidates(status) {
             return;
         }
         let slot = self.slot(path);
