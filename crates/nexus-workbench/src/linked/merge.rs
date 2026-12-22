@@ -246,6 +246,19 @@ pub fn siblings(
     let Some(group) = child.group_id.as_deref() else {
         return vec![];
     };
+    if super::compare::is_person_compare(child) {
+        return threads
+            .iter()
+            .filter(|other| {
+                other.id != child.id
+                    && !other.dormant()
+                    && other.parent_thread_id == child.parent_thread_id
+                    && other.group_id.as_deref() == Some(group)
+                    && super::compare::is_person_compare(other)
+            })
+            .map(|other| other.id.clone())
+            .collect();
+    }
     let Some(own) = task(&child.id) else {
         return vec![];
     };

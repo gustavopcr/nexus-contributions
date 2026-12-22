@@ -246,7 +246,7 @@ impl Workbench {
         Ok(())
     }
 
-    fn parent_active_keeps(&self, parent_id: &str) -> Result<Vec<CompareKept>> {
+    pub(crate) fn parent_active_keeps(&self, parent_id: &str) -> Result<Vec<CompareKept>> {
         Ok(active_compare_keeps(self.reader().notice_kinds(parent_id)?))
     }
 
@@ -258,6 +258,9 @@ impl Workbench {
                 return Ok(Some(kept));
             }
             if child.group_id.is_some() && kept.group == child.group_id {
+                if crate::linked::compare::is_person_compare(child) {
+                    return Ok(Some(kept));
+                }
                 let own = own_task.get_or_insert_with(|| self.first_task(&child.id));
                 if own.is_some() && self.first_task(&kept.child) == *own {
                     return Ok(Some(kept));

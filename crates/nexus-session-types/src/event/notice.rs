@@ -37,6 +37,8 @@ pub enum NoticeKind {
     Omitted,
     /// A watched command ended (`terminal::watch`).
     Watch(WatchNotice),
+    /// A person-started comparison fan-out (`linked::compare`).
+    CompareStarted(CompareStarted),
     /// One attempt of a fan-out was kept and merged into its parent (`linked::merge_checked`).
     CompareKept(CompareKept),
     /// A kept fan-out merge was undone and its discarded siblings were restored (`linked::merge_checked`).
@@ -90,6 +92,16 @@ pub enum WatchEnd {
     Stopped,
     /// Its exit status could not be read.
     NoCode,
+}
+
+/// A person-started comparison fan-out (`NoticeKind::CompareStarted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareStarted {
+    pub group: String,
+    pub prompt: String,
+    pub base: String,
+    pub attempts: Vec<String>,
 }
 
 /// One kept fan-out attempt (`NoticeKind::CompareKept`).

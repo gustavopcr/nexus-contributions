@@ -764,6 +764,26 @@ export interface UndoneKeep {
   restoreErrors?: SiblingError[];
 }
 
+/** One requested attempt in `wb_subsession_compare`. */
+export interface CompareAttemptSpec {
+  agent: string;
+  model?: string;
+  effort?: Effort;
+}
+
+/** Result of `wb_subsession_compare`. */
+export interface CompareStartedResult {
+  group: string;
+  base: string;
+  attempts: ThreadSummary[];
+}
+
+/** Result of `wb_subsession_discard_group`. */
+export interface DiscardedGroup {
+  discarded: string[];
+  discardErrors?: SiblingError[];
+}
+
 /** A session, as the sidebar and the header show it. ("Thread" in the code, "session" on screen.) */
 export interface ThreadSummary {
   id: string;
@@ -1264,6 +1284,7 @@ export type WbEvent =
  * - `moved`: the session moved into a new worktree. `spendStop`: the crew spend cap stopped an automatic turn.
  * - `compacted`: the agent compacted its conversation. `omitted`: Gateway's history did not keep this event.
  * - `watch`: a watched command ended. `delivered`: false when the agent was not told.
+ * - `compareStarted`: the person started a comparison fan-out of 2 to 4 isolated attempts.
  * - `compareKept`: one attempt of a fan-out was kept and merged into its parent.
  * - `compareUndone`: a kept fan-out merge was undone and its discarded siblings were restored.
  */
@@ -1277,6 +1298,7 @@ export type NoticeKind =
   | { type: "compacted" }
   | { type: "omitted" }
   | { type: "watch"; id: string; name: string; end: "stopped" | "noCode" | { exited: number }; delivered: boolean }
+  | { type: "compareStarted"; group: string; prompt: string; base: string; attempts: string[] }
   | {
       type: "compareKept";
       child: string;
@@ -1689,6 +1711,8 @@ export interface Commands {
   wb_subsession_keep_undo: { args: { threadId: string; beforeHead: string; mergeCommit?: string }; result: UndoneKeep };
   /** Stops subsession `threadId` (and the ones it started) if it runs, with no halt, then archives it. True when it ran. */
   wb_subsession_discard: { args: { threadId: string }; result: boolean };
+  /** Stops and archives every non-archived attempt in `groupId` under `threadId`, serialized with keep/undo. Refuses if a kept winner is active. */
+  wb_subsession_discard_group: { args: { threadId: string; groupId: string }; result: DiscardedGroup };
   /**
    * Commits what changed (as `title`), pushes the branch, and opens its pull request with the GitHub CLI against the
    * worktree's base, or finds the open one (the push updated it). Fails while the agent is in a turn.
@@ -2077,6 +2101,30 @@ export interface Commands {
    * session like any subsession's. A proposal that revisits design decision D4 (only agents start subsessions).
    */
   wb_subsession_start: { args: { threadId: string; text: string }; result: ThreadSummary };
+  /**
+   * Starts 2 to 4 isolated comparison attempts atomically under `threadId`, pinned to its current branch HEAD, without
+   * waking the parent agent. Offered when features include "person-compare".
+   */
+  wb_subsession_compare: {
+    args: ({ threadId: string; newParent?: never } | {
+      /** Requires project-compare. The request UUID identifies the new parent. */
+      threadId?: never;
+      requestId: string;
+      newParent: {
+        projectId: string;
+        agent: string;
+        model?: string | null;
+        permissionMode: PermissionMode;
+        effort?: Effort | null;
+        via: Via;
+      };
+    }) & {
+      prompt: string;
+      attempts: CompareAttemptSpec[];
+      requestId?: string;
+    };
+    result: CompareStartedResult;
+  };
 }
 
 /** Events the core emits to every window, for the signed-in organization's sessions only. */
