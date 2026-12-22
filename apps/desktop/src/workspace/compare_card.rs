@@ -410,6 +410,7 @@ pub(super) fn render_compare_card(
         group_keeping,
         group_has_winner,
         confirming,
+        selected_diff: workspace.selected_compare_diff_child(),
         active_keep,
         undoing,
         palette,
@@ -440,6 +441,7 @@ struct RowCtx<'a> {
     group_keeping: bool,
     group_has_winner: bool,
     confirming: Option<&'a str>,
+    selected_diff: Option<&'a str>,
     active_keep: Option<&'a CompareKept>,
     undoing: bool,
     palette: Palette,
@@ -527,6 +529,7 @@ fn attempt_row(
             }))
     });
 
+    let is_previewed = ctx.selected_diff == Some(attempt.id.as_str());
     let is_confirming = ctx.confirming == Some(attempt.id.as_str()) && !ctx.group_keeping;
     let confirm_files = is_confirming.then(|| uncommitted_files(preview)).flatten();
 
@@ -556,20 +559,22 @@ fn attempt_row(
                 actions.push(btn.into_any_element());
             }
             AttemptAction::Diff => {
-                let btn = ui::ghost_button(element_id("compare-diff"), "Diff", palette).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.review_subsession_diff(id.clone(), window, cx);
-                    },
-                ));
+                let btn = if is_previewed {
+                    ui::button(element_id("compare-diff"), "Diff", palette)
+                } else {
+                    ui::ghost_button(element_id("compare-diff"), "Diff", palette)
+                }
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.review_subsession_diff(id.clone(), window, cx);
+                }));
                 actions.push(btn.into_any_element());
             }
-            // #778: switch to open_subsession_beside (in PR 4 alongside Diff).
             AttemptAction::Open => {
                 let btn = ui::ghost_button(element_id("compare-open"), "Open \u{2197}", palette).on_click(cx.listener(
                     move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.open_code(&id, window, cx);
+                        this.open_subsession_beside(&id, window, cx);
                     },
                 ));
                 actions.push(btn.into_any_element());
@@ -647,7 +652,15 @@ fn attempt_row(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(radius::CONTROL))
-        .when(attempt.state == AttemptState::Kept, |row| row.bg(palette.selected))
+        .border_1()
+        .border_color(if is_previewed {
+            palette.border
+        } else {
+            transparent_black()
+        })
+        .when(is_previewed || attempt.state == AttemptState::Kept, |row| {
+            row.bg(palette.selected)
+        })
         .hover(|style| style.bg(palette.hover))
         .child(head)
         .children(attempt.summary.clone().map(|summary| {

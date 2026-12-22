@@ -335,8 +335,21 @@ impl PreviewCache {
     }
 }
 
+/// Attempt diff shown in the right-hand Changes side pane while keeping the parent session open on the left.
+/// Replacing this value drops the previous `Changes` entity, cancelling its in-flight diff load (`Changes::_load`).
+pub(in crate::workspace) struct SelectedDiff {
+    pub(in crate::workspace) path: String,
+    pub(in crate::workspace) branch: String,
+    pub(in crate::workspace) machine: Option<String>,
+    pub(in crate::workspace) parent_id: String,
+    pub(in crate::workspace) child_id: String,
+    pub(in crate::workspace) label: String,
+    pub(in crate::workspace) changes: Entity<crate::side::changes::Changes>,
+    pub(in crate::workspace) _sub: Subscription,
+}
+
 /// Window-scoped compare UI state stored on `CodeSessionState` (no fields added to `Workspace`).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(in crate::workspace) struct CompareState {
     pub(super) cards: Option<super::compare_card::CardIndex>,
     pub(in crate::workspace) previews: PreviewCache,
@@ -351,6 +364,54 @@ pub(in crate::workspace) struct CompareState {
     /// Last measured layout fingerprint per Compare card row index in `drawn_thread`.
     pub(in crate::workspace) drawn: HashMap<usize, u64>,
     pub(in crate::workspace) drawn_thread: Option<String>,
+    /// Subsession attempt diff currently displayed inside the parent's Changes side pane.
+    pub(in crate::workspace) selected_diff: Option<SelectedDiff>,
+}
+
+impl CompareState {
+    pub(in crate::workspace) fn active_diff_for(&self, parent_id: &str) -> Option<&SelectedDiff> {
+        self.selected_diff
+            .as_ref()
+            .filter(|selected| selected.parent_id == parent_id)
+    }
+}
+
+/// Renders the selected attempt's `Changes` view beneath a compact header bar with a return button.
+pub(in crate::workspace) fn render_selected_diff(
+    selected: &SelectedDiff,
+    palette: Palette,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let header = h_flex()
+        .id("compare-diff-header")
+        .flex_none()
+        .h(px(36.))
+        .px(px(12.))
+        .gap(px(8.))
+        .items_center()
+        .border_b_1()
+        .border_color(palette.border)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .child(selected.label.clone()),
+        )
+        .child(
+            ui::ghost_button("compare-diff-back", "Back to session", palette)
+                .flex_none()
+                .on_click(cx.listener(|this, _, window, cx| this.clear_selected_compare_diff(window, cx))),
+        );
+    v_flex()
+        .size_full()
+        .min_h(px(0.))
+        .child(header)
+        .child(div().flex_1().min_h(px(0.)).w_full().child(selected.changes.clone()))
+        .into_any_element()
 }
 
 /// Renders the floating Compare models picker over a window scrim.

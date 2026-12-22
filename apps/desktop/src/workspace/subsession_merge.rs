@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 
 use super::compare_card::rules::{AttemptState, active_keeps_from_blocks, apply_runtime_state, matching_active_keep};
 use super::compare_picker::{
-    ComparePickerState, PreviewKey, PreviewLoad, checked_keep_supported, compare_supported, render_picker,
+    ComparePickerState, PreviewKey, PreviewLoad, SelectedDiff, checked_keep_supported, compare_supported,
+    render_picker, render_selected_diff,
 };
 use super::notice_host::NoticeDo;
 use super::overlay::{Overlay, OverlaySlot};
@@ -137,11 +138,191 @@ impl Workspace {
         );
     }
 
-    /// Review diff: subsession `child`'s branch against its base, in its Changes view (the Workbench's diff).
+    /// Review diff: show subsession `child`'s branch (and uncommitted changes) against its base in the right-hand
+    /// Changes side pane without leaving the open parent conversation. Falls back to opening `child` when no parent
+    /// session is open or `child`'s location is not loaded in memory.
     pub(super) fn review_subsession_diff(&mut self, child: String, window: &mut Window, cx: &mut Context<Self>) {
-        // #778: switch to open_subsession_beside
-        self.open_code(&child, window, cx);
-        self.focus_changes(ChangesSource::Branch, None, window, cx);
+        let Some(parent_id) = (match &self.view {
+            View::Code(view) if view.id != child => Some(view.id.clone()),
+            _ => None,
+        }) else {
+            self.open_code(&child, window, cx);
+            self.focus_changes(ChangesSource::Branch, None, window, cx);
+            return;
+        };
+        self.validate_selected_diff();
+        let Some((worktree, machine)) = self.active_attempt(&parent_id, &child) else {
+            return;
+        };
+        let path = worktree.path.clone();
+        let branch = worktree.branch.clone();
+        let machine = machine.map(str::to_owned);
+        let Some((place, label)) = self.compare_attempt_place(&child) else {
+            self.open_code(&child, window, cx);
+            self.focus_changes(ChangesSource::Branch, None, window, cx);
+            return;
+        };
+        let can_commit = self.runs(&child).is_some();
+        let refusal = self.account_control_reason();
+        let already_showing = self.side.showing(super::side_pane::Tool::Changes);
+        if let Some(selected) = self.code_state.compare.selected_diff.as_mut()
+            && selected.parent_id == parent_id
+            && selected.child_id == child
+        {
+            selected.label = label;
+            let changes = selected.changes.clone();
+            changes.update(cx, |changes, cx| {
+                changes.set_can_commit(can_commit, cx);
+                changes.set_write_refusal(refusal, cx);
+                if already_showing {
+                    changes.refresh(cx);
+                } else {
+                    changes.focus(ChangesSource::Branch, None, cx);
+                }
+            });
+            self.pick_tool(super::side_pane::Tool::Changes, window, cx);
+            self.notify_code_view(cx);
+            cx.notify();
+            return;
+        }
+        let changes = cx.new(|cx| {
+            crate::side::changes::Changes::with_source(
+                Some(child.clone()),
+                place,
+                ChangesSource::Branch,
+                can_commit,
+                window,
+                cx,
+            )
+        });
+        changes.update(cx, |changes, cx| changes.set_write_refusal(refusal, cx));
+        let sub = cx.subscribe_in(&changes, window, Self::on_changes_event);
+        // Replacing `selected_diff` drops the previous attempt's `Changes` entity and cancels any in-flight load.
+        self.code_state.compare.selected_diff = Some(SelectedDiff {
+            path,
+            branch,
+            machine,
+            parent_id,
+            child_id: child.clone(),
+            label,
+            changes,
+            _sub: sub,
+        });
+        self.pick_tool(super::side_pane::Tool::Changes, window, cx);
+        if !self.side.showing(super::side_pane::Tool::Changes) {
+            self.code_state.compare.selected_diff = None;
+            self.open_code(&child, window, cx);
+            self.focus_changes(ChangesSource::Branch, None, window, cx);
+            return;
+        }
+        self.notify_code_view(cx);
+        cx.notify();
+    }
+
+    fn active_attempt(&self, parent: &str, child: &str) -> Option<(&nexus_workbench::event::Worktree, Option<&str>)> {
+        if !matches!(&self.view, View::Code(view) if view.id == parent)
+            || self.session_by_id(parent).is_some_and(|s| s.archived || s.settled)
+        {
+            return None;
+        }
+        let session = self.session_by_id(child)?;
+        let summary = session.linked.as_deref()?;
+        if summary.parent_thread_id.as_deref() != Some(parent)
+            || session.archived
+            || session.settled
+            || summary.dormant()
+        {
+            return None;
+        }
+        let worktree = summary.worktree.as_ref().filter(|w| !w.removed && !w.path.is_empty())?;
+        Some((worktree, session.machine.as_deref()))
+    }
+
+    /// Drop a stale pane and its subscription before handling any more commands from it.
+    pub(super) fn validate_selected_diff(&mut self) {
+        if let Some(selection) = &self.code_state.compare.selected_diff
+            && self
+                .active_attempt(&selection.parent_id, &selection.child_id)
+                .is_none_or(|(worktree, machine)| {
+                    worktree.path != selection.path
+                        || worktree.branch != selection.branch
+                        || machine != selection.machine.as_deref()
+                })
+        {
+            self.code_state.compare.selected_diff = None;
+        }
+    }
+
+    /// Resolves a subsession's diff `Place` and header label purely from in-memory session state (no store reads on the
+    /// UI thread).
+    fn compare_attempt_place(&self, child: &str) -> Option<(crate::side::Place, String)> {
+        let session = self.session_by_id(child)?;
+        let agent = super::code_dock::agent_name(session.agent);
+        let label = match session.model.as_deref() {
+            Some(model) if !model.trim().is_empty() => format!("{agent} \u{00b7} {}", crate::code::model_label(model)),
+            _ if !session.title.trim().is_empty() => format!("{agent} \u{00b7} {}", session.title.trim()),
+            _ => agent.to_string(),
+        };
+        if let Some(machine) = session
+            .machine
+            .clone()
+            .or_else(|| self.machine_source.machine_of(child))
+        {
+            return Some((
+                crate::side::Place::Server(crate::side::server::ServerPlace {
+                    machines: self.machine_source.clone(),
+                    machine,
+                    thread: Some(child.to_string()),
+                    project: None,
+                }),
+                label,
+            ));
+        }
+        let worktree = session.linked.as_deref()?.worktree.as_ref()?;
+        let folder = if worktree.removed {
+            Err("This session\u{2019}s worktree was removed.".into())
+        } else {
+            Ok(crate::code::SessionFolder {
+                path: worktree.path.clone().into(),
+                base: Some(worktree.base.clone()),
+            })
+        };
+        Some((crate::side::Place::Here(folder), label))
+    }
+
+    /// Returns the Changes side pane to the open parent session's own diff.
+    pub(super) fn clear_selected_compare_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code_state.compare.selected_diff.take().is_none() {
+            return;
+        }
+        if self.side.showing(super::side_pane::Tool::Changes) {
+            self.pick_tool(super::side_pane::Tool::Changes, window, cx);
+        }
+        self.notify_code_view(cx);
+        cx.notify();
+    }
+
+    /// The attempt id currently displayed in the parent session's Changes side pane, if visible.
+    pub(super) fn selected_compare_diff_child(&self) -> Option<&str> {
+        if !self.side.showing(super::side_pane::Tool::Changes) {
+            return None;
+        }
+        let View::Code(view) = &self.view else {
+            return None;
+        };
+        self.code_state
+            .compare
+            .active_diff_for(&view.id)
+            .map(|selected| selected.child_id.as_str())
+    }
+
+    /// Renders the currently selected attempt's diff pane when it belongs to the open parent session.
+    pub(super) fn render_selected_compare_diff(&self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let View::Code(view) = &self.view else {
+            return None;
+        };
+        let selected = self.code_state.compare.active_diff_for(&view.id)?;
+        Some(render_selected_diff(selected, palette, cx))
     }
 
     /// Stop all: every attempt in `ids` that still works. Each stops as its own Stop does.

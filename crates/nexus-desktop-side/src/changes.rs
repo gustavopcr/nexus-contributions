@@ -229,6 +229,23 @@ impl Changes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Changes {
+        let source = if thread_id.is_some() {
+            Source::Session
+        } else {
+            Source::Uncommitted
+        };
+        Self::with_source(thread_id, place, source, can_commit, window, cx)
+    }
+
+    /// Creates a `Changes` view already pointed at `source` so its first read does not load a different default view.
+    pub fn with_source(
+        thread_id: Option<String>,
+        place: Place,
+        source: Source,
+        can_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Changes {
         let this = cx.entity();
         let diff = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let diff_pane = cx.new(|cx| DiffPane::new(&this, &diff, cx));
@@ -240,11 +257,7 @@ impl Changes {
             }
         });
         let mut changes = Changes {
-            source: if thread_id.is_some() {
-                Source::Session
-            } else {
-                Source::Uncommitted
-            },
+            source,
             thread_id,
             place,
             turns: Vec::new(),
@@ -1001,25 +1014,28 @@ impl Changes {
     ) {
         self._commit = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await.unwrap_or_else(|_| Err("The commit was cut off.".into()));
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.committing = false;
-                match answer {
-                    Ok(state) => {
-                        this.commit_note = Some(match &state.branch {
-                            Some(branch) => format!("Committed on {branch}.").into(),
-                            None => "Committed.".into(),
-                        });
-                        this.message.update(cx, |input, cx| input.set_value("", window, cx));
-                        cx.emit(ChangesEvent::Committed);
-                    }
-                    Err(error) => {
-                        this.needs_identity = error == git::NO_IDENTITY;
-                        this.commit_note = Some(error.into());
-                    }
-                }
-                this.refresh(cx);
-            });
+            let _ = this.update_in(cx, |this, window, cx| this.finish_commit(answer, window, cx));
         }));
+    }
+
+    /// Apply a reply that the workspace kept alive while its side pane could change.
+    pub fn finish_commit(&mut self, answer: Result<GitState, String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.committing = false;
+        match answer {
+            Ok(state) => {
+                self.commit_note = Some(match &state.branch {
+                    Some(branch) => format!("Committed on {branch}.").into(),
+                    None => "Committed.".into(),
+                });
+                self.message.update(cx, |input, cx| input.set_value("", window, cx));
+                cx.emit(ChangesEvent::Committed);
+            }
+            Err(error) => {
+                self.needs_identity = error == git::NO_IDENTITY;
+                self.commit_note = Some(error.into());
+            }
+        }
+        self.refresh(cx);
     }
 
     /// Open the form for git's name and email. Only for a folder on this computer: a server's git is its own.

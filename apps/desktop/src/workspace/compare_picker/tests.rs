@@ -11,6 +11,7 @@ use crate::workspace::{Auth, View, Workspace};
 use core::prelude::v1::test;
 
 mod catalog;
+mod selection;
 
 fn row(agent: SessionAgent, model: Option<&str>, disabled: Option<&str>) -> ComparePickerRow {
     ComparePickerRow {
@@ -665,4 +666,196 @@ fn focus_preserves_merge_previews_and_explicit_refresh_invalidates_them(cx: &mut
     });
     cx.run_until_parked();
     assert_eq!(committed_events.get(), 1, "successful commit must emit Committed once");
+}
+
+fn attempt_session(id: &str, parent: &str, agent: &str, path: &str) -> crate::code::CodeSession {
+    let thread: nexus_workbench::event::ThreadSummary = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "projectId": "proj",
+        "title": id,
+        "agent": agent,
+        "model": null,
+        "permissionMode": "default",
+        "via": "nexus",
+        "status": "idle",
+        "costUsd": 0.0,
+        "nexusSessions": [],
+        "contextTokens": null,
+        "contextWindow": null,
+        "createdAt": 1,
+        "updatedAt": 2,
+        "archived": false,
+        "parentThreadId": parent,
+        "worktree": {
+            "path": path,
+            "branch": format!("nexus/{id}"),
+            "base": "deadbeef",
+            "removed": false,
+        },
+    }))
+    .expect("thread");
+    crate::code::CodeSession::of(thread)
+}
+
+#[gpui_kit::test]
+fn review_diff_stays_on_parent_swaps_attempts_drops_stale_and_clears(cx: &mut TestAppContext) {
+    let (workspace, cx) = crate::workspace::code_nav::tests::fixture(cx);
+    let dir_a = std::env::temp_dir().join(format!("nexus-cmp-diff-a-{}", uuid::Uuid::new_v4().simple()));
+    let dir_b = std::env::temp_dir().join(format!("nexus-cmp-diff-b-{}", uuid::Uuid::new_v4().simple()));
+    workspace.update(cx, |workspace, _| {
+        workspace.projects[0].sessions.push(attempt_session(
+            "child-a",
+            "nav-test",
+            "claude",
+            &dir_a.to_string_lossy(),
+        ));
+        workspace.projects[0].sessions.push(attempt_session(
+            "child-b",
+            "nav-test",
+            "codex",
+            &dir_b.to_string_lossy(),
+        ));
+        let mut other = crate::workspace::session_keys::tests::session("other-parent");
+        other.project_id = "proj".into();
+        workspace.projects[0].sessions.push(other);
+        if let View::Code(view) = &mut workspace.view {
+            view.blocks
+                .push(nexus_desktop_models::code_blocks::Block::Compare(Box::new(
+                    nexus_workbench::event::CompareStarted {
+                        group: "cmp_diff".into(),
+                        prompt: "Diff test".into(),
+                        base: "deadbeef".into(),
+                        attempts: vec!["child-a".into(), "child-b".into()],
+                    },
+                )));
+        }
+    });
+
+    let (weak_a, id_a) = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.review_subsession_diff("child-a".into(), window, cx);
+        assert!(matches!(&workspace.view, View::Code(view) if view.id == "nav-test"));
+        assert!(workspace.side.showing(crate::workspace::side_pane::Tool::Changes));
+        assert_eq!(workspace.selected_compare_diff_child(), Some("child-a"));
+        assert!(
+            workspace.side.session_changes().is_none(),
+            "parent Changes should stay lazy"
+        );
+        let selected = workspace.code_state.compare.selected_diff.as_ref().expect("selected");
+        let id_a = selected.changes.entity_id();
+        let weak_a = selected.changes.downgrade();
+
+        // Clicking the same attempt again reuses the existing Changes entity.
+        workspace.review_subsession_diff("child-a".into(), window, cx);
+        let again = workspace.code_state.compare.selected_diff.as_ref().expect("selected");
+        assert_eq!(again.changes.entity_id(), id_a);
+
+        // Switching to child-b keeps the parent open and replaces child-a's Changes entity.
+        workspace.review_subsession_diff("child-b".into(), window, cx);
+        assert!(matches!(&workspace.view, View::Code(view) if view.id == "nav-test"));
+        assert_eq!(workspace.selected_compare_diff_child(), Some("child-b"));
+        let selected_b = workspace.code_state.compare.selected_diff.as_ref().expect("selected");
+        assert_ne!(selected_b.changes.entity_id(), id_a);
+
+        // Diff comments from child-b attach to child-b, never to the parent.
+        let comment = nexus_workbench::diff_comment::DiffComment {
+            id: "c1".into(),
+            path: "src/lib.rs".into(),
+            range: "lines 1-2".into(),
+            quote: "fn x() {}".into(),
+            text: "looks clean".into(),
+        };
+        let changes_b = selected_b.changes.clone();
+        workspace.on_changes_event(
+            &changes_b,
+            &crate::side::changes::ChangesEvent::Comment(comment),
+            window,
+            cx,
+        );
+        assert!(!workspace.code_state.diff_comments.contains_key("nav-test"));
+        assert_eq!(workspace.code_state.diff_comments.get("child-b").map(Vec::len), Some(1));
+
+        // A completed commit from the selected attempt's Changes view invalidates compare previews.
+        let gen_before = workspace.code_state.compare.previews.generation();
+        workspace.on_changes_event(&changes_b, &crate::side::changes::ChangesEvent::Committed, window, cx);
+        assert!(workspace.code_state.compare.previews.generation() > gen_before);
+        (weak_a, id_a)
+    });
+
+    cx.run_until_parked();
+    assert_ne!(
+        id_a,
+        workspace.read_with(cx, |w, _| {
+            w.code_state
+                .compare
+                .selected_diff
+                .as_ref()
+                .expect("b")
+                .changes
+                .entity_id()
+        })
+    );
+    assert!(
+        weak_a.upgrade().is_none(),
+        "dropped child-a Changes entity cannot accept late diff loads"
+    );
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        // A comment from an unrelated stale Changes entity is ignored.
+        let stale = cx.new(|cx| {
+            crate::side::changes::Changes::with_source(
+                Some("child-a".into()),
+                crate::side::Place::Here(Err("stale".into())),
+                nexus_workbench::changes_source::ChangesSource::Branch,
+                false,
+                window,
+                cx,
+            )
+        });
+        let comment = nexus_workbench::diff_comment::DiffComment {
+            id: "c2".into(),
+            path: "src/lib.rs".into(),
+            range: "line 1".into(),
+            quote: "x".into(),
+            text: "stale".into(),
+        };
+        workspace.on_changes_event(
+            &stale,
+            &crate::side::changes::ChangesEvent::Comment(comment.clone()),
+            window,
+            cx,
+        );
+        assert!(!workspace.code_state.diff_comments.contains_key("child-a"));
+        assert!(!workspace.code_state.diff_comments.contains_key("nav-test"));
+        let gen_stale = workspace.code_state.compare.previews.generation();
+        workspace.on_changes_event(&stale, &crate::side::changes::ChangesEvent::Committed, window, cx);
+        assert_eq!(workspace.code_state.compare.previews.generation(), gen_stale);
+
+        // "Back to session" restores the parent's own Changes pane.
+        workspace.clear_selected_compare_diff(window, cx);
+        assert!(workspace.selected_compare_diff_child().is_none());
+        let parent = workspace.side.session_changes().expect("parent pane");
+
+        // Clicking a parent diff chip (`focus_changes`) clears any active attempt preview.
+        workspace.review_subsession_diff("child-a".into(), window, cx);
+        assert_eq!(workspace.selected_compare_diff_child(), Some("child-a"));
+        workspace.on_changes_event(
+            &parent,
+            &crate::side::changes::ChangesEvent::Comment(comment),
+            window,
+            cx,
+        );
+        assert!(!workspace.code_state.diff_comments.contains_key("nav-test"));
+        workspace.on_changes_event(&parent, &crate::side::changes::ChangesEvent::Committed, window, cx);
+        assert!(workspace.code_state.compare.previews.generation() > gen_stale);
+        workspace.focus_changes(nexus_workbench::changes_source::ChangesSource::Branch, None, window, cx);
+        assert!(workspace.selected_compare_diff_child().is_none());
+
+        // Navigating away from the parent clears the preview when side pane updates.
+        workspace.review_subsession_diff("child-a".into(), window, cx);
+        assert_eq!(workspace.selected_compare_diff_child(), Some("child-a"));
+        workspace.open_code("other-parent", window, cx);
+        workspace.pick_tool(crate::workspace::side_pane::Tool::Changes, window, cx);
+        assert!(workspace.code_state.compare.selected_diff.is_none());
+    });
+    cx.run_until_parked();
 }

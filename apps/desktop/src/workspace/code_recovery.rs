@@ -367,6 +367,7 @@ impl Workspace {
                 this.settle_new_session(cx);
                 // The sessions are in: the launch's mark stops turning (`cold_start.rs`).
                 this.home_load.loaded();
+                this.validate_selected_diff();
                 super::compare_card::update_cards(this, cx);
                 if again {
                     this.refresh_code_overview(cx);
