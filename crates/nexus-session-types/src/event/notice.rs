@@ -37,6 +37,8 @@ pub enum NoticeKind {
     Omitted,
     /// A watched command ended (`terminal::watch`).
     Watch(WatchNotice),
+    /// Codex will retry the current request without starting another turn.
+    CodexRetry { overloaded: bool, delay_ms: Option<i64> },
     /// A person-started comparison fan-out (`linked::compare`).
     CompareStarted(CompareStarted),
     /// One attempt of a fan-out was kept and merged into its parent (`linked::merge_checked`).

@@ -503,7 +503,7 @@ fn refuse<T>(code: OrchCode, message: impl Into<String>) -> Result<T, OrchError>
 
 /// The built-in agent always uses Gateway. Coding agents inherit the parent's route, except those
 /// without a Gateway route, which use their own sign-in.
-pub(crate) fn child_via(agent: SessionAgent, parent: Via) -> Via {
+pub fn child_via(agent: SessionAgent, parent: Via) -> Via {
     match agent.coding() {
         None => Via::Nexus,
         Some(coding) if coding.entry().billing.gateway.is_none() => Via::Subscription,

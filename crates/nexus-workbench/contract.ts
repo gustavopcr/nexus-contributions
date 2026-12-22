@@ -1309,6 +1309,7 @@ export type NoticeKind =
       mergeCommit?: string;
       discarded?: string[];
     }
+  | { type: "codexRetry"; overloaded: boolean; delayMs: number | null }
   | { type: "compareUndone"; child: string; group?: string; beforeHead: string; mergeCommit?: string };
 
 /** A session's voice call as its end-of-call card shows it. Times are ms since 1970. */
