@@ -260,6 +260,10 @@ fn new_session_compares_in_the_selected_project_without_a_previous_message(cx: &
         ws.code_form.mode = PermissionMode::Plan;
         assert!(!ws.compare_offered());
         ws.code_form.mode = PermissionMode::Default;
+        ws.code_form.access = Some(crate::code_run::AgentAccess {
+            subscriptions: true,
+            answer: None,
+        });
         ws.code_form.pick_plan(SessionAgent::Codex);
         let mut info = agent_info(SessionAgent::Codex, true, &["gpt-5"]);
         info.models.as_mut().unwrap()[0].efforts = vec![Effort::Low, Effort::High];
