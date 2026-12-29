@@ -8,10 +8,10 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use nexus_desktop_new_session::project_row::{Badge, Label, pick_row, section_label};
 
 use super::project_match::{self, Found};
 use super::{View, Workspace, glyph, menu_item_hover, picker_navigation};
@@ -24,7 +24,7 @@ const GITHUB_SHOWN: usize = 8;
 /// The scrolling list's height; New project, Open a folder and the hints stay in view under it.
 const LIST_HEIGHT: f32 = 352.;
 
-const MENU_WIDTH: f32 = 420.;
+const MENU_WIDTH: f32 = 480.;
 
 /// Which rows a query looks at. The chips show while something is typed; Tab cycles them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +57,8 @@ impl Scope {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ProjectPick {
     NoProject,
+    /// A Gateway project of the sidebar, by id, with a copy here or not (`gateway_pick.rs`).
+    Gateway(String),
     /// The person's own project, by id.
     Own(String),
     /// A repository's project: its copies' ids, the lead's first.
@@ -138,47 +140,6 @@ impl MenuRows {
     }
 }
 
-/// A row's words and the byte ranges in them to mark.
-pub(super) struct Label {
-    pub text: SharedString,
-    pub marks: Vec<Range<usize>>,
-}
-
-impl Label {
-    fn marked(text: impl Into<SharedString>, marks: Vec<Range<usize>>) -> Label {
-        Label {
-            text: text.into(),
-            marks,
-        }
-    }
-}
-
-impl From<&'static str> for Label {
-    fn from(text: &'static str) -> Label {
-        Label::marked(text, Vec::new())
-    }
-}
-
-impl From<String> for Label {
-    fn from(text: String) -> Label {
-        Label::marked(text, Vec::new())
-    }
-}
-
-impl From<SharedString> for Label {
-    fn from(text: SharedString) -> Label {
-        Label::marked(text, Vec::new())
-    }
-}
-
-/// What a project menu row shows on the right, in a slot of its own so the rows' columns line up: where its project
-/// lives, as icons (this computer, Cloud, a server), or a GitHub repository's lock and how long since its last push.
-pub(super) enum Badge {
-    None,
-    Places(Vec<(Lucide, String)>),
-    GitHub { private: bool, age: Option<String> },
-}
-
 /// The better of a match on a row's name and one on its detail; a tie keeps the name's.
 type Hit = (i32, Vec<Range<usize>>, Vec<Range<usize>>);
 
@@ -226,7 +187,51 @@ impl Workspace {
             _ => None,
         };
 
+        let groups = group_projects(&self.projects);
+        let stands: Vec<Option<String>> = groups
+            .iter()
+            .map(|group| super::gateway_pick::stands_for(self, group, cx))
+            .collect();
+        let group_picked = |ids: &[String], key: &Option<String>| match (&picked_key, key) {
+            (Some(picked), Some(key)) => picked == key,
+            (None, _) if !cloud && !plain => self.code_form.project.as_ref().is_some_and(|id| ids.contains(id)),
+            _ => false,
+        };
+
         let mut projects: Vec<(i32, Row)> = Vec::new();
+        let gateway = if self.is_local() {
+            Vec::new()
+        } else {
+            super::gateway_pick::rows(self, cx)
+        };
+        let started = cloud.then(|| self.project_start(cx)).flatten();
+        for project in &gateway {
+            let by_name = found(&project.name).map(|hit| (hit.score, hit.marks, Vec::new()));
+            let by_repo = project
+                .repos
+                .iter()
+                .filter_map(|repo| found(repo))
+                .map(|hit| (hit.score, Vec::new(), Vec::new()))
+                .max_by_key(|(score, ..)| *score);
+            let Some((score, name_marks, detail_marks)) = better(by_name, by_repo) else {
+                continue;
+            };
+            let picked = match &started {
+                Some(started) => started.id == project.id,
+                None => groups.iter().zip(&stands).any(|(group, stands)| {
+                    stands.as_ref() == Some(&project.id) && group_picked(&group.ids(), &repo_key(&group.lead.remotes))
+                }),
+            };
+            projects.push((
+                score,
+                Row {
+                    pick: ProjectPick::Gateway(project.id.clone()),
+                    name_marks,
+                    detail_marks,
+                    picked,
+                },
+            ));
+        }
         for project in self.groups.groups.projects.iter().filter(|_| !self.is_local()) {
             if let Some(hit) = found(&project.name) {
                 projects.push((
@@ -240,7 +245,12 @@ impl Workspace {
                 ));
             }
         }
-        let groups = group_projects(&self.projects);
+        // A group a Gateway project's row stands for has none of its own.
+        let groups: Vec<_> = groups
+            .iter()
+            .zip(&stands)
+            .filter_map(|(group, stands)| stands.is_none().then_some(group))
+            .collect();
         let keys: Vec<Option<String>> = groups.iter().map(|group| repo_key(&group.lead.remotes)).collect();
         for (group, key) in groups.iter().zip(&keys) {
             let by_name = found(&group.lead.name).map(|hit| (hit.score, hit.marks, Vec::new()));
@@ -252,11 +262,7 @@ impl Workspace {
                 continue;
             };
             let ids = group.ids();
-            let picked = match (&picked_key, key) {
-                (Some(picked), Some(key)) => picked == key,
-                (None, _) if !cloud && !plain => self.code_form.project.as_ref().is_some_and(|id| ids.contains(id)),
-                _ => false,
-            };
+            let picked = started.is_none() && group_picked(&ids, key);
             projects.push((
                 score,
                 Row {
@@ -387,12 +393,19 @@ impl Workspace {
             }
             sections.push((Section::GitHub, rows));
         }
+        let taken = self.new_project_name().is_some_and(|name| {
+            let gateway = gateway.iter().map(|project| project.name.as_str());
+            let own = self.groups.groups.projects.iter().map(|project| project.name.as_str());
+            let folders = groups.iter().map(|group| group.lead.name.as_str());
+            super::gateway_pick::name_taken(&name, gateway.chain(own).chain(folders))
+        });
         MenuRows {
             sections,
             counts,
             github_total,
             // While its name field is open, New project is that field, not a row.
-            new_project: !self.is_local() && !(self.groups.adding.is_some() && self.groups.adding_in_menu),
+            // Nor is it one while a project has the typed name: that project is in the list.
+            new_project: !self.is_local() && !taken && !(self.groups.adding.is_some() && self.groups.adding_in_menu),
             searching,
         }
     }
@@ -426,6 +439,7 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            ProjectPick::Gateway(id) => self.pick_gateway_project(&id, window, cx),
             ProjectPick::Own(id) => self.pick_own_project(id, window, cx),
             ProjectPick::Repo(ids) => self.pick_repo_project(ids, window, cx),
             ProjectPick::GitHub(repo) => self.pick_github_repo(repo, window, cx),
@@ -443,6 +457,33 @@ impl Workspace {
         self.check_claude_trust(cx);
         // Another project may sit on another machine, whose plans the composer shows (`plan_probe.rs`).
         self.probe_plans_in_view(cx);
+    }
+
+    /// A Gateway project opens where its row said (`gateway_pick.rs`).
+    fn pick_gateway_project(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use super::gateway_pick::{self, Opens};
+        self.overlay.close_launch_menu();
+        let Some(row) = gateway_pick::rows(self, cx).into_iter().find(|row| row.id == id) else {
+            return;
+        };
+        let cloud = row.opens == Opens::Cloud;
+        // With a server picked in Runs on, a project with nowhere to open is set up on that server.
+        let server = match super::run_place::place(self, cx) {
+            nexus_desktop_new_session::place::RunPlace::Server { id, .. } if row.opens == Opens::SetUp => Some(id),
+            _ => None,
+        };
+        match row.opens {
+            Opens::Copy { project, .. } => {
+                self.leave_plain();
+                self.open_new_code_in(project, window, cx);
+            }
+            Opens::Cloud | Opens::SetUp => {
+                let project = self.gateway_view(cx).and_then(|view| view.in_project(None, Some(id)));
+                if let Some(project) = project {
+                    self.open_in_gateway_project_on(project, cloud, server.as_deref(), window, cx);
+                }
+            }
+        }
     }
 
     /// Up, Down and Enter in the project menu's search; Tab (Shift+Tab: `back`) cycles the scope while something is
@@ -538,8 +579,11 @@ impl Workspace {
         let name_field = self.render_new_project_field(true, palette);
         // Only the list scrolls: the search, New project and the hints stay put, and the list shrinks when the
         // menu has less room. The box itself (`menu_box`) does not scroll.
+        // Cloud was picked and the project can't run there: why, above the search (`cloud_check.rs`).
+        let reason = self.cloud_ui.menu_reason.clone().filter(|_| self.cloud_ui.on && !plain);
         self.launch_box("launch-project-menu", MENU_WIDTH, palette, cx)
             .overflow_hidden()
+            .children(reason.map(|reason| cloud_reason(reason, palette)))
             .child(self.render_project_search(palette, cx))
             .when(rows.searching && !self.is_local(), |menu| {
                 menu.child(self.render_scope_chips(&rows, palette, cx))
@@ -556,7 +600,7 @@ impl Workspace {
                     .children(list),
             )
             .child(div().flex_none().h(px(1.)).mx(px(4.)).my(px(6.)).bg(palette.border))
-            .when(!self.is_local(), |menu| {
+            .when(!self.is_local() && (rows.new_project || name_field.is_some()), |menu| {
                 menu.child(match name_field {
                     Some(field) => field,
                     None => {
@@ -619,7 +663,7 @@ impl Workspace {
                         .justify_center()
                         .cursor_pointer()
                         .hover(|style| menu_item_hover(style, palette))
-                        .tooltip(|window, cx| Tooltip::new("Clear").build(window, cx))
+                        .aria_label("Clear")
                         .child(glyph(Lucide::X, palette.icon).size(px(12.)))
                         .on_click(cx.listener(|this, _, window, cx| this.clear_project_search(window, cx))),
                 )
@@ -729,7 +773,7 @@ impl Workspace {
                 // Recents retired: a session with no project goes to the default section, by the name the person gave it.
                 Some(
                     format!(
-                        "A chat, in {}",
+                        "A session, in {}",
                         self.groups.groups.default_section().map_or_else(
                             || crate::i18n::tr("General").to_string(),
                             |section| section.name.clone()
@@ -741,6 +785,45 @@ impl Workspace {
                 row.picked,
                 palette,
             ),
+            ProjectPick::Gateway(id) => {
+                let Some(project) = super::gateway_pick::rows(self, cx)
+                    .into_iter()
+                    .find(|row| &row.id == id)
+                else {
+                    return div().id("launch-project-gone");
+                };
+                let detail = project.repositories();
+                let badge = match project.note() {
+                    Some((place, line)) => Badge::Opens {
+                        whole: super::gateway_pick::note_fits(
+                            MENU_WIDTH,
+                            &project.name,
+                            detail.as_deref().unwrap_or_default(),
+                            &line,
+                        ),
+                        place,
+                        line,
+                    },
+                    None if project.copy_here => Badge::Places(vec![(
+                        Lucide::Laptop,
+                        crate::i18n::tr(crate::code::THIS_COMPUTER).to_string(),
+                    )]),
+                    None => Badge::None,
+                };
+                pick_row(
+                    SharedString::from(format!("launch-opens-{id}")),
+                    Lucide::Folder,
+                    name(project.name),
+                    detail.map(|detail| format!("· {detail}").into()),
+                    badge,
+                    row.picked,
+                    palette,
+                )
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("launch-opens-{id}")
+                })
+            }
             ProjectPick::Own(id) => {
                 let project_name = self
                     .groups
@@ -831,24 +914,37 @@ impl Workspace {
     }
 }
 
-/// A section's title, with its count on the right.
-fn section_label(title: SharedString, count: Option<SharedString>, palette: Palette) -> impl IntoElement {
+/// Why the menu opened when Cloud was picked: the project can't run there as it is. The alert, then the words, over a
+/// rule; as the greyed Cloud row's note reads in Runs on.
+fn cloud_reason(reason: SharedString, palette: Palette) -> impl IntoElement {
     h_flex()
+        .debug_selector(|| "launch-project-cloud-reason".into())
+        .flex_none()
+        .items_start()
+        .gap(px(8.))
         .px(px(10.))
-        .pt(px(8.))
-        .pb(px(2.))
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.faint)
-        .child(div().flex_1().min_w(px(0.)).truncate().child(title))
-        .children(count)
+        .pt(px(6.))
+        .pb(px(10.))
+        .mb(px(4.))
+        .border_b_1()
+        .border_color(palette.border)
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(palette.muted)
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.5))
+                .child(Icon::new(Lucide::CircleAlert).size(px(14.)).text_color(palette.warning)),
+        )
+        .child(div().flex_1().min_w(px(0.)).child(reason))
 }
 
 /// The keys under the menu: Up and Down, what Enter does to the lit row, Tab while something is typed, and Esc.
 fn render_hints(lit: Option<&ProjectPick>, searching: bool, palette: Palette) -> impl IntoElement {
     let enter = match lit {
         Some(ProjectPick::NoProject) => Some("chat"),
-        Some(ProjectPick::Own(_) | ProjectPick::Repo(_)) => Some("open"),
+        Some(ProjectPick::Gateway(_) | ProjectPick::Own(_) | ProjectPick::Repo(_)) => Some("open"),
         Some(ProjectPick::GitHub(_)) => Some("open in Cloud"),
         Some(ProjectPick::MoreGitHub) => Some("show all"),
         Some(ProjectPick::NewProject) => Some("create"),
@@ -875,109 +971,4 @@ fn render_hints(lit: Option<&ProjectPick>, searching: bool, palette: Palette) ->
         .children(enter.map(|what| hint("↵", what)))
         .when(searching, |hints| hints.child(hint("Tab", "scope")))
         .child(hint("Esc", if searching { "clear" } else { "close" }))
-}
-
-/// `label` with its marks drawn strong.
-fn marked(label: Label, palette: Palette) -> StyledText {
-    let mark = HighlightStyle {
-        color: Some(palette.strong),
-        font_weight: Some(FontWeight::SEMIBOLD),
-        ..Default::default()
-    };
-    let text = label.text;
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = label
-        .marks
-        .into_iter()
-        .filter(|range| range.start < range.end && range.end <= text.len())
-        .filter(|range| text.is_char_boundary(range.start) && text.is_char_boundary(range.end))
-        .map(|range| (range, mark))
-        .collect();
-    StyledText::new(text).with_highlights(highlights)
-}
-
-/// A row of the project menu: the icon, the name, the repository it works on or its owner (muted), its badge on the
-/// right, and a check on the picked one.
-pub(super) fn pick_row(
-    id: impl Into<ElementId>,
-    icon: Lucide,
-    name: Label,
-    detail: Option<Label>,
-    badge: Badge,
-    picked: bool,
-    palette: Palette,
-) -> Stateful<Div> {
-    let id: ElementId = id.into();
-    let badge_id = ElementId::NamedChild(std::sync::Arc::new(id.clone()), "badge".into());
-    let badge = match badge {
-        Badge::None => div(),
-        Badge::Places(places) => {
-            let names = places
-                .iter()
-                .map(|(_, name)| name.clone())
-                .collect::<Vec<_>>()
-                .join(", ");
-            div()
-                .children(
-                    places
-                        .into_iter()
-                        .map(|(icon, _)| glyph(icon, palette.faint).size(px(13.))),
-                )
-                .child(
-                    div()
-                        .id(badge_id)
-                        .absolute()
-                        .inset_0()
-                        .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx)),
-                )
-        }
-        Badge::GitHub { private, age } => div()
-            .gap(px(4.))
-            .text_size(px(11.))
-            .text_color(palette.faint)
-            .when(private, |badge| {
-                badge.child(glyph(Lucide::Lock, palette.faint).size(px(11.)))
-            })
-            .children(age),
-    };
-    h_flex()
-        .id(id)
-        .w_full()
-        .h(px(30.))
-        .px(px(10.))
-        .gap(px(10.))
-        .rounded(px(8.))
-        .cursor_pointer()
-        .hover(|style| menu_item_hover(style, palette))
-        .child(glyph(icon, palette.icon).size(px(15.)).flex_none())
-        .child(
-            div()
-                .flex_none()
-                .max_w(px(200.))
-                .truncate()
-                .text_size(px(13.5))
-                .child(marked(name, palette)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .text_size(px(12.))
-                .text_color(palette.faint)
-                .children(detail.map(|detail| marked(detail, palette))),
-        )
-        // The badge's slot keeps its width on every row, so the icons and the checks line up.
-        .child(
-            badge
-                .relative()
-                .flex()
-                .flex_none()
-                .w(px(64.))
-                .gap(px(6.))
-                .items_center()
-                .justify_end(),
-        )
-        .child(div().w(px(14.)).flex_none().when(picked, |slot| {
-            slot.child(Icon::new(Lucide::Check).size(px(14.)).text_color(palette.foreground))
-        }))
 }

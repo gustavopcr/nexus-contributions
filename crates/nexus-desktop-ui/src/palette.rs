@@ -56,7 +56,7 @@ pub struct Palette {
     pub menu: Hsla,
     pub menu_hover: Hsla,
     /// A floating surface that is not a menu: dialogs, toasts, confirmations, the jump-to-latest button. Opaque: the
-    /// raised white or #323236 as before; see-through: the floating tier, as the menus.
+    /// raised white or #222225; see-through: the floating tier, as the menus.
     pub pop: Hsla,
     /// A picked chip or segment (`pages::ui::thumb`): a step above `selected`.
     pub thumb: Hsla,
@@ -108,11 +108,21 @@ impl Palette {
     /// the window's appearance. A window that stays opaque (the panel, a detached window, a theme's preview) takes
     /// `solid()` of it.
     pub fn for_choice(choice: ThemeChoice, appearance: WindowAppearance) -> Palette {
-        Palette::solid_for(Palette::is_dark(choice, appearance)).frosted(crate::frost::shown())
+        let dark = Palette::is_dark(choice, appearance);
+        // A colour theme is flat colours: Transparency does not apply under it (`colour_theme`).
+        if crate::colour_theme::covers(dark) {
+            return Palette::solid_for(dark);
+        }
+        Palette::solid_for(dark).frosted(crate::frost::shown())
     }
 
-    /// The solid palette, as an opaque window draws it.
+    /// The solid palette, as an opaque window draws it, in the account's colour theme when one is worn.
     pub fn solid_for(dark: bool) -> Palette {
+        crate::colour_theme::worn(Palette::nexus(dark))
+    }
+
+    /// Nexus's own solid palette, whatever colour theme is worn: a theme's preview paints on it.
+    pub fn nexus(dark: bool) -> Palette {
         if dark { Palette::dark() } else { Palette::light() }
     }
 
@@ -192,9 +202,9 @@ impl Palette {
 
     fn dark() -> Palette {
         Palette {
-            background: rgb(0x18181A).into(),
-            sidebar: rgb(0x1C1C1E).into(),
-            raised: rgb(0x323236).into(),
+            background: rgb(0x111112).into(),
+            sidebar: rgb(0x161618).into(),
+            raised: rgb(0x1E1E20).into(),
             hover: rgba(0xFFFFFF0D).into(),
             selected: rgba(0xFFFFFF14).into(),
             foreground: rgb(0xF2F2F4).into(),
@@ -202,7 +212,7 @@ impl Palette {
             muted: rgb(0xA1A1A6).into(),
             faint: rgb(0x919191).into(),
             icon: rgb(0x8E8E93).into(),
-            border: rgb(0x2E2E30).into(),
+            border: rgb(0x272729).into(),
             primary: rgb(0xF2F2F4).into(),
             primary_foreground: rgb(0x111113).into(),
             destructive: rgb(0xFF8A84).into(),
@@ -215,12 +225,12 @@ impl Palette {
             live: rgb(0x30D158).into(),
             strong: rgb(0xFFFFFF).into(),
             bubble: rgba(0xFFFFFF14).into(),
-            menu: rgb(0x28282C).into(),
+            menu: rgb(0x202022).into(),
             menu_hover: rgba(0xFFFFFF14).into(),
-            pop: rgb(0x323236).into(),
-            thumb: rgb(0x3A3A3D).into(),
-            control: rgb(0x313133).into(),
-            scrim: rgba(0x18181A80).into(),
+            pop: rgb(0x222225).into(),
+            thumb: rgb(0x303033).into(),
+            control: rgb(0x272729).into(),
+            scrim: rgba(0x0B0B0C99).into(),
             frosted: false,
             dark: true,
         }
@@ -306,7 +316,8 @@ impl Palette {
     }
 
     /// The keyboard focus ring (`--nx-focus-ring`): a 2 px ring outside the box, no blur. Add it to the focused box's
-    /// shadows.
+    /// shadows. GPUI paints the shadow behind the whole box, not only around it: a box with no fill, or a see-through
+    /// one, would show it as a dark block. Use it only on a solid fill, and `focus_ring_inside` on every other box.
     pub fn focus_ring(&self) -> BoxShadow {
         BoxShadow {
             color: self.focus_ring,
@@ -314,6 +325,14 @@ impl Palette {
             blur_radius: px(0.),
             spread_radius: px(crate::tokens::FOCUS_RING),
             inset: false,
+        }
+    }
+
+    /// `focus_ring` drawn inside the box's edge, so the box needs no fill.
+    pub fn focus_ring_inside(&self) -> BoxShadow {
+        BoxShadow {
+            inset: true,
+            ..self.focus_ring()
         }
     }
 

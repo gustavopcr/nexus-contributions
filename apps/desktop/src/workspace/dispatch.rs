@@ -241,7 +241,7 @@ impl Workspace {
                         }),
                         cx,
                     ),
-                    SessionAction::CopyBranch(branch) => cx.write_to_clipboard(ClipboardItem::new_string(branch)),
+                    SessionAction::CopyBranch(branch) => crate::ui::clipboard::write(branch, cx),
                     SessionAction::Stop => self.stop(window, cx),
                     SessionAction::Snooze(at) => self.change_session(
                         args(UpdateArgs {
@@ -360,6 +360,7 @@ impl Workspace {
             Target::Workbench(command) => self.run_workbench(command, window, cx),
             Target::Entry(entry) => match entry.go {
                 Go::NewChat => self.start_new_session(window, cx),
+                Go::ToggleSidebar if self.compact_settings(window) => self.toggle_settings_nav(window, cx),
                 Go::ToggleSidebar => self.toggle_sidebar(cx),
                 Go::Workbench(command) => self.run_workbench(command, window, cx),
                 Go::Shortcuts | Go::Orgs => {}
@@ -491,6 +492,10 @@ impl Workspace {
                 Ok(json!({ "changed": view != before, "view": view }))
             }
             WindowCommand::OpenSettings { section } => {
+                // `schedule.open`: Settings › Schedules shows that schedule first.
+                if let Some(id) = section.strip_prefix("schedules#") {
+                    crate::pages::focus_schedule(id);
+                }
                 let path = format!("/settings/{section}");
                 let target = if let Some((found, anchor)) = super::settings_registry::resolve_field(&path) {
                     Target::SettingField(found, anchor)
@@ -539,6 +544,22 @@ impl Workspace {
             WindowCommand::SetSetting { key, value } => {
                 super::agent_settings::set(self, key, value, crate::managed::policy(), window, cx)
             }
+            WindowCommand::ThemeLayout { on } => super::theme_layout::set(*on, cx),
+            WindowCommand::LinkFolder {
+                project_id,
+                gateway_project_id,
+                restore,
+                if_rev,
+            } => super::agent_folder_link::link(self, project_id, Some(gateway_project_id), *restore, *if_rev, cx),
+            WindowCommand::UnlinkFolder { project_id, if_rev } => {
+                super::agent_folder_link::link(self, project_id, None, false, *if_rev, cx)
+            }
+            WindowCommand::ProposeInterface { .. }
+            | WindowCommand::ReadInterface
+            | WindowCommand::UndoInterface { .. } => Err(OrchError::new(
+                OrchCode::UiUnavailable,
+                "This Nexus window does not take interface proposals.",
+            )),
             // It answers once the project is made, so it comes through `agent_create_project` (`windows/agent.rs`).
             WindowCommand::CreateProject { .. } => Err(OrchError::new(
                 OrchCode::BadInput,

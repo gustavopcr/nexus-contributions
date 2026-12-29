@@ -181,7 +181,18 @@ impl<'a> Desktop<'a> {
         if from_session && message["method"] == "tools/call" {
             let name = message["params"]["name"].as_str();
             let scoped_send = name == Some("send_message") && message["params"]["arguments"]["as_session"].is_object();
-            let read = matches!(name, Some("list_sessions" | "show_session" | "find_app_action"));
+            // A session may turn a schedule off, never on, and delete one an agent added (the app checks which).
+            let read = matches!(
+                name,
+                Some(
+                    "list_sessions"
+                        | "show_session"
+                        | "find_app_action"
+                        | "list_schedules"
+                        | "pause_schedule"
+                        | "delete_schedule"
+                )
+            );
             if !read && !scoped_send {
                 return Err(CliError::new("This action needs a person outside the session.").into());
             }
@@ -206,6 +217,15 @@ impl<'a> Desktop<'a> {
 
     /// Calls tool `name`: its structured answer, or its error as the CLI's.
     pub fn call(&self, name: &str, arguments: Value) -> Result<Value> {
+        // The app asks the person to allow each start, stop, message as them, approval answer and schedule run.
+        let confirmed = match name {
+            "start_session" | "stop_session" | "answer_approval" | "run_schedule" => true,
+            "send_message" => !arguments["as_session"].is_object(),
+            _ => false,
+        };
+        if confirmed && !in_session(self.ctx) {
+            self.ctx.io.err("Allow it in Nexus for desktop: it asks you now.");
+        }
         let reply = self.send(&json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}
         }))?;

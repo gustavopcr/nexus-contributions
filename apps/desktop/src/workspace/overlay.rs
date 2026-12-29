@@ -11,6 +11,7 @@
 //! panel that hold them).
 
 use super::Workspace;
+use super::archive_ask::ArchiveAsk;
 use super::chat_menu::ChatMenu;
 use super::chat_rows::RowMenu;
 use super::code_title::TopPanel;
@@ -66,8 +67,8 @@ pub(super) enum Overlay {
     LocalHeadMenu,
     /// The prompt stash's menu (`stash.rs`).
     StashMenu,
-    /// The usage popover over the composer's usage gauge (`usage_meter.rs`).
-    UsageMeter,
+    /// The composer's gauge popover: who pays and what is left (`gauge.rs`).
+    Gauge,
     /// What teammates see, from the sidebar Team head's info icon (`team_presence.rs`).
     TeamSharing,
     /// The open Code session's top bar panel: its meter, commands, git panel, pull request card, Cloud. Opening one
@@ -77,6 +78,8 @@ pub(super) enum Overlay {
     Palette(PaletteOpen),
     /// An image shown full size over the window.
     ImageViewer(ImageViewer),
+    /// The question before an archive that deletes cloud sessions (`archive_ask.rs`).
+    ArchiveAsk(ArchiveAsk),
     /// Send Feedback…: its own view, which owns the form (`feedback_dialog.rs`).
     Feedback(FeedbackOpen),
     /// New bot: its own view, which owns the form (`pages/bot_new.rs`, opened in `org_scope.rs`).
@@ -132,6 +135,7 @@ impl Workspace {
                 self.restore_session_anchor(window, cx);
             }
             Some(Overlay::MicMenu) => self.close_mic_menu(),
+            Some(Overlay::ArchiveAsk(ask)) => ask.give_focus_back(window, cx),
             Some(Overlay::Palette(_)) => {
                 self.close_palette(window, cx);
                 return true;
@@ -235,7 +239,7 @@ slots! {
         AddGroupMenu: add_group_menu, close_add_group_menu;
         LocalHeadMenu: local_head_menu, close_local_head_menu;
         StashMenu: stash_menu, close_stash_menu;
-        UsageMeter: usage_meter, close_usage_meter;
+        Gauge: gauge, close_gauge;
         TeamSharing: team_sharing, close_team_sharing;
         AssistantMenu: assistant_menu, close_assistant_menu;
         ConversationList: conversation_list, close_conversation_list;
@@ -256,6 +260,7 @@ slots! {
         ImageViewer(ImageViewer): image_viewer, image_viewer_mut, close_image_viewer;
         CodeTop(TopPanel): code_top, code_top_mut, close_code_top;
         Palette(PaletteOpen): palette, palette_mut, close_palette;
+        ArchiveAsk(ArchiveAsk): archive_ask, archive_ask_mut, close_archive_ask;
         Feedback(FeedbackOpen): feedback, feedback_mut, close_feedback;
         NewBot(NewBotOpen): new_bot, new_bot_mut, close_new_bot;
         SubsessionMenu(String): subsession_menu, subsession_menu_mut, close_subsession_menu;

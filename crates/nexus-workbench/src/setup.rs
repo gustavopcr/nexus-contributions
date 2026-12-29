@@ -12,16 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc};
 
 use crate::default_setup::LocalSetup;
 use crate::event::{Image, SetupStatus, ThreadSummary, WbEvent};
 use crate::process::{self, Shell, Spawn};
-use crate::{AdmittedExecution, Result, Workbench};
+use crate::{AdmittedExecution, Result, SendContext, Workbench};
 
-/// A setup that runs longer than this is stopped (a first `npm ci` in a big repository takes minutes, not ten).
-pub const TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A setup that prints nothing for this long is stopped as hung. One that keeps printing runs as long as it needs: a
+/// first `npm ci` or a cold build in a big repository can take far longer than ten minutes.
+pub const SILENCE: Duration = Duration::from_secs(10 * 60);
 /// How often what the script printed is written to the log while it runs.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// The output kept in the log: its first `KEEP` bytes, then only its last `TAIL` (where a failure says why).
@@ -48,6 +51,26 @@ pub struct Outcome {
 pub async fn run(
     spawn: &Spawn,
     timeout: Duration,
+    stop: impl Future<Output = ()>,
+    flush: impl FnMut(String),
+) -> Outcome {
+    run_limited(spawn, timeout, false, stop, flush).await
+}
+
+/// [`run`], but `silence` counts from its last output: a script that keeps printing is never stopped for its time.
+pub async fn run_until_silent(
+    spawn: &Spawn,
+    silence: Duration,
+    stop: impl Future<Output = ()>,
+    flush: impl FnMut(String),
+) -> Outcome {
+    run_limited(spawn, silence, true, stop, flush).await
+}
+
+async fn run_limited(
+    spawn: &Spawn,
+    timeout: Duration,
+    from_last_output: bool,
     stop: impl Future<Output = ()>,
     mut flush: impl FnMut(String),
 ) -> Outcome {
@@ -80,7 +103,12 @@ pub async fn run(
     let mut cut: Option<SetupStatus> = None;
     let exit = loop {
         tokio::select! {
-            Some(chunk) = rx.recv() => output.push(&chunk),
+            Some(chunk) = rx.recv() => {
+                output.push(&chunk);
+                if from_last_output {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
+                }
+            }
             _ = tick.tick() => {
                 let ready = output.take();
                 if !ready.is_empty() {
@@ -130,7 +158,7 @@ const PIECE: usize = 8 * 1024;
 /// Sends what `pipe` prints, line by line (a line longer than [`PIECE`] in pieces), until it closes. Both streams
 /// share one channel, so a line over [`PIECE`] on one can have the other's output between its pieces in the log.
 fn pump(pipe: impl AsyncRead + Unpin + Send + 'static, tx: mpsc::UnboundedSender<String>) {
-    tokio::spawn(pieces(pipe, PIECE, move |piece| tx.send(piece).is_ok()));
+    nexus_task::spawn(pieces(pipe, PIECE, move |piece| tx.send(piece).is_ok()));
 }
 
 /// Reads `pipe` to its end, giving `send` each line, or each `max` bytes of a longer one (cut between characters).
@@ -284,6 +312,27 @@ fn running() -> std::sync::MutexGuard<'static, HashMap<String, Running>> {
     RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A message's place in the line for session `thread_id`'s setup script. The message is in the line from here on, also
+/// when nothing polls this yet: the messages sent after it cannot overtake it. None: no setup runs.
+pub(crate) fn place(thread_id: &str) -> BoxFuture<'static, Option<OwnedMutexGuard<()>>> {
+    let gate = running().get(thread_id).map(|running| running.gate.clone());
+    let mut place = async move { Some(gate?.lock_owned().await) }.boxed();
+    match (&mut place).now_or_never() {
+        Some(ended) => std::future::ready(ended).boxed(),
+        None => place,
+    }
+}
+
+/// A new session's first message, logged while its setup runs ([`Workbench::send_after_setup`]).
+pub(crate) struct First {
+    /// Its `User` row.
+    pub(crate) seq: i64,
+    /// Its [`place`], ahead of every message sent later.
+    pub(crate) place: BoxFuture<'static, Option<OwnedMutexGuard<()>>>,
+    /// The session's Stops before it ([`crate::next_login_line`]).
+    pub(crate) stops: u64,
+}
+
 /// The script a new worktree of a project runs: a plain local project's saved one. A Gateway project's own copy has no
 /// worktrees: its setup runs once in its folder (`crate::folder_setup`).
 fn worktree_script(saved: Option<String>, own_copy: bool) -> Option<String> {
@@ -367,12 +416,12 @@ impl Workbench {
             PathBuf::from(&worktree.path),
             crate::worktree_repo(Path::new(project), Path::new(&worktree.path)),
         );
-        tokio::spawn(async move {
+        nexus_task::spawn(async move {
             let _update_activity = update_activity;
-            let spawn = tokio::task::spawn_blocking(move || shell(&script, &worktree, &project, &login)).await;
+            let spawn = nexus_task::spawn_blocking(move || shell(&script, &worktree, &project, &login)).await;
             let outcome = match spawn {
                 Ok(spawn) => {
-                    run(&spawn, TIMEOUT, stop.notified(), |output| {
+                    run_until_silent(&spawn, SILENCE, stop.notified(), |output| {
                         let _ = wb.append(&thread_id, event(SetupStatus::Running, output, None, None));
                     })
                     .await
@@ -398,9 +447,8 @@ impl Workbench {
     /// Waits for the session's setup script, if one is running, and gives the place it held in line. The waiting
     /// messages take it one at a time in the order they came: the caller keeps the guard until its message reached
     /// the agent (`start` registered the run or queued the turn), so the next one cannot overtake it.
-    pub(crate) async fn wait_for_setup(&self, thread_id: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let gate = running().get(thread_id).map(|running| running.gate.clone())?;
-        Some(gate.lock_owned().await)
+    pub(crate) async fn wait_for_setup(&self, thread_id: &str) -> Option<OwnedMutexGuard<()>> {
+        place(thread_id).await
     }
 
     /// Stops the session's running setup script with its whole process group. It ends as
@@ -415,8 +463,32 @@ impl Workbench {
         true
     }
 
-    /// A new session's first message while its setup runs: sent from here, so making the session doesn't wait for the
-    /// setup. Sending fails into the session's log, where the person is by then.
+    /// Sends a new session's first message. `after_setup`: it is logged already, and waits for the setup.
+    pub(crate) async fn send_creation_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+        images: Vec<Image>,
+        context: &str,
+        admitted_execution: Option<&AdmittedExecution>,
+        after_setup: Option<First>,
+    ) -> Result<()> {
+        let first = SendContext {
+            mentions: context,
+            creating: true,
+            typed_by_person: true,
+            admitted_execution,
+            stops: after_setup.as_ref().map(|first| first.stops),
+            after_setup,
+            ..SendContext::default()
+        };
+        nexus_task::boxed(|| self.send_with(thread_id, text, images, None, true, first)).await
+    }
+
+    /// A new session's first message while its setup runs. It is logged now, so it has its turn's id, a retry of the
+    /// start finds it, and a restart keeps it. It is sent from a task of its own, so making the session doesn't wait for
+    /// the setup. Nobody waits for that send: a refusal goes into the session's log, and the message is kept
+    /// ([`crate::kept_line`]). An agent that cannot start fails the message's turn, as in every session.
     pub(crate) fn send_after_setup(
         &self,
         thread_id: String,
@@ -424,29 +496,57 @@ impl Workbench {
         images: Vec<Image>,
         context: String,
         admitted: Option<AdmittedExecution>,
-    ) {
+    ) -> Result<()> {
+        let user = WbEvent::User {
+            text: text.trim_end().into(),
+            images: images.clone(),
+            from: None,
+            inbox_ids: vec![],
+        };
+        let stops = crate::next_login_line::stops(self, &thread_id);
+        let logged = self.log_person(&thread_id, None, user)?;
+        let seq = logged.ok_or("The first message was not logged.")?.seq;
+        let after_setup = Some(First {
+            seq,
+            place: place(&thread_id),
+            stops,
+        });
         let wb = self.clone();
         // The start's timing goes on in the spawned task: its line is written once the first message reached the agent.
         let timing = crate::start_timing::current();
-        let direct = crate::app_actions::mcp::direct_input();
-        let send = async move {
-            if let Err(text) = wb
-                .send_creation_message(&thread_id, &text, images, &context, admitted.as_ref())
-                .await
-            {
+        let direct = crate::app_actions::setup_rights::direct_input();
+        let send = nexus_task::boxed(|| async move {
+            let sent = nexus_task::boxed(|| {
+                wb.send_creation_message(&thread_id, &text, images, &context, admitted.as_ref(), after_setup)
+            })
+            .await;
+            if let Err(text) = sent {
                 crate::start_timing::failed();
-                let _ = wb.append(&thread_id, WbEvent::Error { text, detail: None });
+                if wb.reader().is_owed(&thread_id, seq).unwrap_or(true)
+                    && let Err(error) = wb.keep(&thread_id, &[seq])
+                {
+                    eprintln!("nexus-workbench: {thread_id}: {error}");
+                }
+                let _ = wb.append(
+                    &thread_id,
+                    WbEvent::Error {
+                        text,
+                        detail: None,
+                        code: None,
+                    },
+                );
             }
-        };
-        tokio::spawn(async move {
+        });
+        nexus_task::spawn(async move {
             let send = async {
                 match timing {
                     Some(timing) => timing.scope(send).await,
                     None => send.await,
                 }
             };
-            crate::app_actions::mcp::with_desktop_input(direct, send).await;
+            crate::app_actions::setup_rights::with_input(direct, send).await;
         });
+        Ok(())
     }
 }
 
@@ -475,7 +575,7 @@ mod tests {
         let mut flushed = Vec::new();
         let outcome = run(
             &sh("echo one; echo two >&2; exit 4"),
-            TIMEOUT,
+            SILENCE,
             std::future::pending(),
             |out| flushed.push(out),
         )
@@ -484,7 +584,7 @@ mod tests {
         assert!(all.contains("one\n") && all.contains("two\n"), "{all:?}");
         assert_eq!((outcome.status, outcome.exit_code), (SetupStatus::Failed, Some(4)));
 
-        let outcome = run(&sh("true"), TIMEOUT, std::future::pending(), |_| {}).await;
+        let outcome = run(&sh("true"), SILENCE, std::future::pending(), |_| {}).await;
         assert_eq!((outcome.status, outcome.exit_code), (SetupStatus::Done, Some(0)));
     }
 
@@ -494,7 +594,7 @@ mod tests {
         let script = sh("(for i in $(seq 1 120); do echo tick; sleep 0.05; done) & exit 0");
         // The login-shell lookup in `sh` stays outside the timer.
         let started = Instant::now();
-        let outcome = run(&script, TIMEOUT, std::future::pending(), |_| {}).await;
+        let outcome = run(&script, SILENCE, std::future::pending(), |_| {}).await;
         assert_eq!(outcome.status, SetupStatus::Done);
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     }
@@ -563,7 +663,7 @@ mod tests {
         let mut flushed = Vec::new();
         let outcome = run(
             &sh("echo early; sleep 1.5; echo late; sleep 2.5"),
-            TIMEOUT,
+            SILENCE,
             std::future::pending(),
             |out| flushed.push(out),
         )
@@ -588,6 +688,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_that_keeps_printing_runs_past_the_silence_limit() {
+        // 3 s of output, a line each 0.1 s, against a 1 s silence limit.
+        let script = sh("i=0; while [ $i -lt 30 ]; do echo tick; sleep 0.1; i=$((i+1)); done; echo finished");
+        let mut flushed = Vec::new();
+        let outcome = run_until_silent(&script, Duration::from_secs(1), std::future::pending(), |out| {
+            flushed.push(out)
+        })
+        .await;
+        assert_eq!(outcome.status, SetupStatus::Done, "{flushed:?}");
+        assert!(outcome.duration > Duration::from_secs(1));
+        assert!((flushed.concat() + &outcome.rest).ends_with("finished\n"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_script_is_stopped_after_the_silence_limit() {
+        let script = sh("echo begun; sleep 30");
+        let started = Instant::now();
+        let outcome = run_until_silent(&script, Duration::from_millis(300), std::future::pending(), |_| {}).await;
+        assert_eq!(outcome.status, SetupStatus::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
     async fn stop_ends_the_script_and_what_it_started() {
         let marker = std::env::temp_dir().join(format!("nexus-setup-stop-{}", std::process::id()));
         let _ = std::fs::remove_file(&marker);
@@ -598,7 +721,7 @@ mod tests {
         let mut flushed = Vec::new();
         let outcome = run(
             &script,
-            TIMEOUT,
+            SILENCE,
             tokio::time::sleep(Duration::from_millis(300)),
             |out| flushed.push(out),
         )
@@ -615,7 +738,7 @@ mod tests {
     async fn a_missing_shell_fails_without_running() {
         let mut spawn = sh("true");
         spawn.program = PathBuf::from("/nonexistent/shell");
-        let outcome = run(&spawn, TIMEOUT, std::future::pending(), |_| {}).await;
+        let outcome = run(&spawn, SILENCE, std::future::pending(), |_| {}).await;
         assert_eq!((outcome.status, outcome.exit_code), (SetupStatus::Failed, None));
         assert!(outcome.rest.contains("Could not start"));
     }
@@ -644,7 +767,7 @@ mod tests {
     async fn a_long_progress_bar_neither_hangs_nor_fills_the_log() {
         let outcome = run(
             &sh("i=0; while [ $i -lt 20000 ]; do printf '\\r[%05d]' $i; i=$((i+1)); done; echo; echo done"),
-            TIMEOUT,
+            SILENCE,
             std::future::pending(),
             |_| {},
         )

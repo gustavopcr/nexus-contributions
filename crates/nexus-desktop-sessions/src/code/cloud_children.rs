@@ -10,7 +10,7 @@
 //! session that started it, so a child read on another device nests under its parent here, with no row of this
 //! computer's own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nexus_client::sessions::Session;
 use nexus_workbench::event::ThreadSummary;
@@ -80,6 +80,8 @@ fn take_machine_sessions(projects: &mut Vec<CodeProject>, machine: &str) -> Vec<
 
 /// How often the sidebar reads Gateway's sessions. Between reads it files the tree with the rows it kept.
 pub const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+/// How often it reads them while the server tells what changes ([`crate::machines::Machines::rows_version`]).
+pub const READ_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 /// How long the sidebar waits for Gateway's sessions. A slower answer keeps the rows it has.
 pub const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -88,7 +90,12 @@ pub const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct GatewayTree {
     scope: Option<String>,
     rows: Vec<Session>,
-    next: Option<std::time::Instant>,
+    asked: Option<std::time::Instant>,
+    /// The version of the server's rows when it asked last, and when its rows were read.
+    asked_at: Option<u64>,
+    read_at: Option<u64>,
+    /// The sessions ended here, under each id they had. A read that began before the end can still list one.
+    ended: HashSet<String>,
 }
 
 impl GatewayTree {
@@ -100,15 +107,20 @@ impl GatewayTree {
         }
         self.scope = Some(scope.to_string());
         self.rows.clear();
-        self.next = None;
+        (self.asked, self.asked_at, self.read_at) = (None, None, None);
     }
 
-    /// Whether a read is due at `now`. A due read sets the next one [`READ_EVERY`] later.
-    pub fn due(&mut self, now: std::time::Instant) -> bool {
-        if self.next.is_some_and(|at| at > now) {
+    /// Whether a read is due at `now`: every [`READ_EVERY`]. While the server tells of each change (`version`), at once
+    /// after one, and else every [`READ_QUIET`]. A session that starts has no thread yet, and nothing tells when it has.
+    pub fn due(&mut self, now: std::time::Instant, version: Option<u64>) -> bool {
+        let changed = version.is_some() && version != self.asked_at;
+        let whole = self.rows.iter().all(|row| row.thread_id.is_some() || row.ended());
+        let quiet = version.is_some() && version == self.read_at && whole;
+        let every = if quiet { READ_QUIET } else { READ_EVERY };
+        if !changed && self.asked.is_some_and(|at| now < at + every) {
             return false;
         }
-        self.next = Some(now + READ_EVERY);
+        (self.asked, self.asked_at) = (Some(now), version);
         true
     }
 
@@ -116,11 +128,34 @@ impl GatewayTree {
     pub fn answered(&mut self, rows: Option<Vec<Session>>) {
         if let Some(rows) = rows {
             self.rows = rows;
+            self.read_at = self.asked_at;
+            self.drop_ended();
         }
     }
 
-    /// Files `projects` with the rows it holds.
+    /// The sessions `ids` ended here, with their machine: no read shows them again.
+    pub fn ended(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.ended.extend(ids);
+        self.drop_ended();
+    }
+
+    fn drop_ended(&mut self) {
+        let ended = &self.ended;
+        let is_ended = |id: &str| ended.contains(id);
+        self.rows
+            .retain(|row| !is_ended(&row.id) && !row.thread_id.as_deref().is_some_and(is_ended));
+    }
+
+    /// Files `projects` with the rows it holds, less the sessions ended here.
     pub fn nest(&self, projects: &mut Vec<CodeProject>) {
+        if !self.ended.is_empty() {
+            projects.retain_mut(|project| {
+                let before = project.sessions.len();
+                project.sessions.retain(|session| !self.ended.contains(&session.id));
+                // A cloud project is there for its sessions only.
+                project.machine.is_none() || !project.sessions.is_empty() || before == 0
+            });
+        }
         nest(projects, &self.rows);
     }
 

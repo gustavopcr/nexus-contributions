@@ -8,11 +8,27 @@ use nexus_desktop_models::code_blocks::Block;
 use nexus_workbench::event::{TurnStatus, WbEvent};
 use serde_json::{Value, json};
 
-use super::super::fixture::{Gateway, bot, draw, open_on};
+use super::super::fixture::{self, Gateway, bot, draw, open_on};
 
 const CS: &str = "cs_0123456789abcdef0123456789abcdef01234567";
 const RUN_SESSION: &str = "/v1/sessions/cs_0123456789abcdef0123456789abcdef01234567";
 const EVENTS: &str = "/v1/cloud/machines/cm_1/history/t_1/events?after=0&limit=500";
+
+/// A model picked while a run works: the run keeps its model, and a line under it says what the next runs use.
+#[gpui_kit::test]
+fn a_pick_while_a_run_works_marks_where_the_next_runs_change(cx: &mut TestAppContext) {
+    let cards = vec![fixture::card("brun_1", "running", Some("check CI"))];
+    let (_, gateway, cx) = fixture::linked(cx, bot(None), cards);
+    let mut sonnet = bot(None);
+    sonnet["model"] = json!("claude-sonnet-5-5");
+    gateway.set("/v1/bots/bot_a", sonnet);
+    assert!(cx.debug_bounds("bot-model-mark").is_none(), "no mark before a pick");
+    fixture::click(cx, "bot-model-chip");
+    fixture::click(cx, "launch-row-1");
+    let mark = cx.debug_bounds("bot-model-mark").expect("the mark shows");
+    let live = cx.debug_bounds("bot-live-line").expect("the run still works");
+    assert!(mark.top() >= live.bottom(), "the mark sits under the run at work");
+}
 
 /// Run `id` with its own session `CS`.
 fn card(id: &str, status: &str, message: &str, outcome: Option<&str>) -> Value {
@@ -118,6 +134,52 @@ fn a_run_the_person_may_not_read_shows_its_outcome_line(cx: &mut TestAppContext)
     );
     assert!(cx.debug_bounds("bot-run-closed").is_some());
     assert!(cx.debug_bounds("bot-run-show").is_none());
+}
+
+/// A conversation's turn whose reply the chat read shows the reply, not Gateway's outcome line again under it.
+#[gpui_kit::test]
+fn a_turn_whose_reply_shows_has_no_outcome_line_under_it(cx: &mut TestAppContext) {
+    let gateway = Rc::new(Gateway::default());
+    gateway.set(
+        RUN_SESSION,
+        json!({ "id": CS, "state": "idle", "threadId": "t_1", "machine": { "id": "cm_1" } }),
+    );
+    let bodies = [
+        json!({ "kind": "user", "text": "check CI" }),
+        json!({ "kind": "text", "id": "m1", "text": "CI is green.\nOUTCOME: checked CI" }),
+        json!({ "kind": "turnEnd", "turnId": "u1", "status": "completed", "durationMs": 1000 }),
+    ];
+    let events: Vec<Value> = bodies
+        .iter()
+        .enumerate()
+        .map(|(at, body)| json!({ "seq": at + 1, "at": 1000, "body": body.to_string() }))
+        .collect();
+    gateway.set(
+        EVENTS,
+        json!({ "enabled": true, "firstSeq": 1, "lastSeq": 3, "events": events }),
+    );
+    let turn = json!({ "kind": "message", "generation": 1, "state": "done", "sessionId": CS,
+        "startEvent": 1, "endEvent": 3 });
+    let mut turn_card = card("brun_1", "done", "check CI", Some("checked CI"));
+    turn_card["sessions"] = json!([]);
+    turn_card["turn"] = turn;
+    let mut conversation_bot = bot(None);
+    conversation_bot["pays"] = json!("credits");
+    let (page, _, cx) = open_on(cx, gateway, conversation_bot, vec![turn_card]);
+    page.update(cx, |page, cx| {
+        page.bots.update(cx, |bots, cx| bots.set_conversation_served(true, cx))
+    });
+    draw(cx);
+    let (texts, answers) = page.read_with(cx, |page, cx| {
+        let blocks = page.blocks();
+        let texts = blocks.iter().filter(|block| matches!(block, Block::Text(_))).count();
+        let answers: Vec<String> = (0..blocks.len())
+            .filter_map(|ix| page.foot_at(ix, cx).and_then(|foot| foot.answer))
+            .collect();
+        (texts, answers)
+    });
+    assert!(texts > 0, "the bot's reply shows");
+    assert!(answers.is_empty(), "no outcome line repeats it: {answers:?}");
 }
 
 /// The reason line under the foot whose run ends at row `ix`.

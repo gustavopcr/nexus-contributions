@@ -39,6 +39,17 @@ impl nexus_desktop_models::gateway_projects::ProjectsGateway for AccountGateway 
     fn write_keyed(&self, verb: Verb, path: String, body: Option<Value>, key: String) -> DetailedRequest {
         AccountGateway::write_keyed(self, verb, path, body, key)
     }
+
+    fn write_matched(
+        &self,
+        verb: Verb,
+        path: String,
+        body: Option<Value>,
+        key: String,
+        if_match: String,
+    ) -> DetailedRequest {
+        AccountGateway::write_matched(self, verb, path, body, key, if_match)
+    }
 }
 
 /// The bots model's calls (`models/bots.rs`) go through the account's guards. Its paths come from
@@ -83,6 +94,16 @@ impl AccountGateway {
         }
     }
 
+    /// Whether both handles belong to the same accepted sign-in.
+    pub fn same_sign_in(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+            && match (&self.credential, &other.credential) {
+                (AccountCredential::SignedIn(a), AccountCredential::SignedIn(b)) => a.same_read(b),
+                (AccountCredential::Fixture, AccountCredential::Fixture) => true,
+                _ => false,
+            }
+    }
+
     pub fn url(&self) -> &str {
         self.backend.url()
     }
@@ -117,6 +138,28 @@ impl AccountGateway {
     /// A write with the caller's own `Idempotency-Key` (`Backend::write_keyed`).
     pub fn write_keyed(&self, verb: Verb, path: String, body: Option<Value>, key: String) -> DetailedRequest {
         self.dispatch(|gate| gate.write_keyed(verb, path, body, key))
+            .unwrap_or_else(|| {
+                Box::pin(async { Err(nexus_client::error::Transport::Other(ACCOUNT_CHANGED.into()).into()) })
+            })
+    }
+
+    /// Read the value and the response tag under the same account guard.
+    pub fn read_versioned(&self, path: String) -> crate::backend::VersionedRead {
+        self.dispatch(|gate| gate.read_versioned(path)).unwrap_or_else(|| {
+            Box::pin(async { Err(nexus_client::error::Transport::Other(ACCOUNT_CHANGED.into()).into()) })
+        })
+    }
+
+    /// Send the version the person reviewed, even if another view read a newer version.
+    pub fn write_matched(
+        &self,
+        verb: Verb,
+        path: String,
+        body: Option<Value>,
+        key: String,
+        if_match: String,
+    ) -> DetailedRequest {
+        self.dispatch(|gate| gate.write_matched(verb, path, body, key, if_match))
             .unwrap_or_else(|| {
                 Box::pin(async { Err(nexus_client::error::Transport::Other(ACCOUNT_CHANGED.into()).into()) })
             })
@@ -210,6 +253,11 @@ impl AccountGateway {
         crate::voice::gateway_voice::voice(say, crate::voice::speaker::system())
     }
 
+    /// The core protocol's connection, while this account is current ([`crate::Gateway::core`]).
+    pub fn core(&self) -> Option<nexus_protocol_client::Client> {
+        self.dispatch(|gate| gate.core()).flatten()
+    }
+
     /// The signed-in client, while this account is current.
     pub fn live_client(&self) -> Option<nexus_client::Client> {
         self.dispatch(|gate| gate.session_client()()).flatten()
@@ -285,6 +333,8 @@ account_events! {
     fn set_notification_setting(group: String, channel: String, on: bool);
     fn load_month_report();
     fn set_month_report(on: bool);
+    fn load_colour_theme();
+    fn set_colour_theme(choice: serde_json::Value);
     fn list_tokens();
     fn create_token(label: String);
     fn revoke_tokens(ids: Vec<String>);

@@ -93,7 +93,7 @@ fn agent(agent: SessionAgent, models: &[&str]) -> AgentInfo {
     }
 }
 
-fn codex_effort_catalog() -> AgentInfo {
+pub(in crate::workspace) fn codex_effort_catalog() -> AgentInfo {
     let mut info = agent(SessionAgent::Codex, &["wide", "narrow", "plain"]);
     let models = info.models.as_mut().unwrap();
     models[0].efforts = vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh];
@@ -155,6 +155,68 @@ fn code_picks_switch_agents_and_keep_supported_effort_for_default(cx: &mut TestA
         );
         assert_eq!(workspace.code_form.effort, Some(Effort::High));
         assert_eq!(workspace.code_form.model, None);
+    });
+}
+
+/// The panel's state machine on the real window (`panel_state.rs`): a click uses the model and the panel stays open
+/// on it, the arrows only preview, and Esc steps back to the model in use before it closes.
+#[gpui_kit::test]
+fn a_click_keeps_the_panel_open_the_arrows_preview_and_escape_steps_back(cx: &mut TestAppContext) {
+    use nexus_desktop_new_session::panel_state::PanelEvent;
+    let _agents = crate::code_run::fixture_agents(Vec::new());
+    let (workspace, cx) = fixture(cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.view = View::NewCode;
+        workspace.code_form.agent = SessionAgent::Claude;
+        workspace.code_form.model = Some("sonnet".into());
+        workspace.code_form.remember();
+        workspace.open_overlay(Overlay::LaunchMenu(LaunchMenu::Model));
+        workspace.prepare_model_search(window, cx);
+        let rows = workspace.launch_rows(cx);
+        let at = |model: &str| {
+            rows.iter()
+                .position(|row| row.agent == SessionAgent::Claude && row.model.as_deref() == Some(model))
+                .unwrap_or_else(|| panic!("no {model} row"))
+        };
+        let (sonnet, opus) = (at("sonnet"), at("opus"));
+        assert_eq!(
+            workspace.composer.state(cx).picker.cursor,
+            sonnet,
+            "the pane opens on the model in use"
+        );
+
+        workspace.run_panel_event(PanelEvent::Click(opus), window, cx);
+        assert_eq!(workspace.code_form.model.as_deref(), Some("opus"));
+        assert_eq!(
+            workspace.overlay.launch_menu(),
+            Some(LaunchMenu::Model),
+            "a click keeps the panel open"
+        );
+        assert_eq!(workspace.composer.state(cx).picker.cursor, opus);
+
+        workspace.run_panel_event(PanelEvent::Step { down: false }, window, cx);
+        assert_ne!(workspace.composer.state(cx).picker.cursor, opus);
+        assert_eq!(
+            workspace.code_form.model.as_deref(),
+            Some("opus"),
+            "the arrows use nothing"
+        );
+
+        workspace.run_panel_event(PanelEvent::Escape, window, cx);
+        assert_eq!(
+            workspace.composer.state(cx).picker.cursor,
+            opus,
+            "Esc goes back to the model in use"
+        );
+        assert_eq!(workspace.overlay.launch_menu(), Some(LaunchMenu::Model));
+        workspace.run_panel_event(PanelEvent::Escape, window, cx);
+        assert_eq!(workspace.overlay.launch_menu(), None, "Esc on it closes");
+
+        workspace.open_overlay(Overlay::LaunchMenu(LaunchMenu::Model));
+        workspace.prepare_model_search(window, cx);
+        workspace.run_panel_event(PanelEvent::DoubleClick(sonnet), window, cx);
+        assert_eq!(workspace.code_form.model.as_deref(), Some("sonnet"));
+        assert_eq!(workspace.overlay.launch_menu(), None, "a double click uses and closes");
     });
 }
 
@@ -1503,11 +1565,36 @@ fn existing_nexus_session_picker_switches_gateway_models_on_machine_runner(cx: &
 
 #[cfg(debug_assertions)]
 #[gpui_kit::test]
-fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut TestAppContext) {
+fn cloud_opencode_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut TestAppContext) {
     let _agents = crate::code_run::fixture_agents(Vec::new());
     let (workspace, cx) = deferred_fixture(cx);
     let calls = MachineCalls::default();
-    let id = "cloud-codex-switch";
+    let id = "cloud-opencode-switch";
+    // OpenCode is absent from the handoff picker. Set up the confirmation directly to test its payer rules.
+    let seed_switch = |workspace: &mut Workspace| {
+        let runs = workspace.runs(id).expect("fixture runs");
+        let skip_notice = workspace.code_form.skip_agent_switch_notice();
+        let View::Code(view) = &mut workspace.view else {
+            panic!("code view");
+        };
+        view.agent_switch = Some(crate::workspace::agent_switch::PendingSwitch {
+            target: nexus_workbench::agent_switch::AgentSwitch {
+                expected_agent: SessionAgent::Claude,
+                agent: SessionAgent::Opencode,
+                model: Some("anthropic/opus".into()),
+                effort: None,
+                via: Via::Subscription,
+                account: None,
+                fast: false,
+            },
+            source: runs.source(),
+            runs,
+            busy: false,
+            skip_notice,
+            error: None,
+            context_tokens: None,
+        });
+    };
     let click = |cx: &mut VisualTestContext, selector: &'static str| {
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1523,16 +1610,16 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         workspace.auth = Auth::SignedIn;
         workspace.code_list.error = None;
         workspace.code_list.loaded = true;
-        workspace.cloud_machines = vec![crate::code::cloud_children::tests::machine(
+        workspace.set_cloud_machines(vec![crate::code::cloud_children::tests::machine(
             MACHINE,
             "cs_chat",
             crate::cloud::CloudState::Ready,
-        )];
+        )]);
         workspace.code_form.harness = Some(RemoteHarness {
             machine: MACHINE.into(),
             agents: vec![
                 agent(SessionAgent::Claude, &["opus"]),
-                agent(SessionAgent::Codex, &["gpt-5"]),
+                agent(SessionAgent::Opencode, &["anthropic/opus"]),
             ],
             error: None,
             checking: true,
@@ -1562,16 +1649,11 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
             added_at: 0,
             empty_workspace: false,
         }];
-        let mut view = crate::workspace::code_view::new_code_view(id.into(), window, cx);
-        view.dock.menu = Some(Menu::Model);
-        workspace.view = View::Code(view);
+        workspace.view = View::Code(crate::workspace::code_view::new_code_view(id.into(), window, cx));
 
-        let codex = LaunchRow {
-            agent: SessionAgent::Codex,
-            model: Some("gpt-5".into()),
-        };
-        assert!(workspace.launch_rows(cx).contains(&codex), "cloud Codex row");
-        workspace.pick_model_row(codex, window, cx);
+        seed_switch(workspace);
+        // The skip notice path calls the same confirmation action as the Switch button.
+        workspace.confirm_agent_switch(cx);
         let switch = match &workspace.view {
             View::Code(view) => view.agent_switch.as_ref().expect("confirmation stays open"),
             _ => panic!("code view"),
@@ -1584,25 +1666,15 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         );
     });
     click(cx, "agent-switch-cancel");
-    workspace.update_in(cx, |workspace, window, cx| {
+    workspace.update_in(cx, |workspace, _, cx| {
         assert!(matches!(&workspace.view, View::Code(view) if view.agent_switch.is_none()));
         assert!(calls.sent("wb_thread_switch_agent").is_empty(), "cancel sends nothing");
-        if let View::Code(view) = &mut workspace.view {
-            view.dock.menu = Some(Menu::Model);
-        }
-        workspace.pick_model_row(
-            LaunchRow {
-                agent: SessionAgent::Codex,
-                model: Some("gpt-5".into()),
-            },
-            window,
-            cx,
-        );
+        seed_switch(workspace);
         assert!(matches!(&workspace.view, View::Code(view) if view.agent_switch.as_ref().is_some_and(|s| !s.busy)));
         workspace.confirm_agent_switch(cx);
         assert!(
             calls.sent("wb_thread_switch_agent").is_empty(),
-            "My plan is refused for cloud Codex"
+            "My plan is refused for cloud OpenCode"
         );
         let switch = match &workspace.view {
             View::Code(view) => view.agent_switch.as_ref(),
@@ -1648,8 +1720,8 @@ fn cloud_codex_refused_plan_keeps_confirmation_even_with_skip_notice(cx: &mut Te
         assert_eq!(sent.len(), 1, "one switch after the Organization choice");
         assert_eq!(sent[0]["threadId"], id);
         assert_eq!(sent[0]["expectedAgent"], "claude");
-        assert_eq!(sent[0]["agent"], "codex");
-        assert_eq!(sent[0]["model"], "gpt-5");
+        assert_eq!(sent[0]["agent"], "opencode");
+        assert_eq!(sent[0]["model"], "anthropic/opus");
         assert_eq!(sent[0]["via"], "nexus");
     });
     cx.run_until_parked();

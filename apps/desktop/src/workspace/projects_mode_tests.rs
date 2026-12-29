@@ -3,7 +3,7 @@
 mod test_backend;
 
 use super::super::{Auth, Workspace, machine_source::MachineSource};
-use super::{Cloud, cloud_default_row, cloud_parts, status_slot};
+use super::{Cloud, cloud_parts, status_slot};
 use crate::gateway::Account;
 use crate::models::projects_mode::{Mode, PROBE_DEADLINE};
 use futures::channel::mpsc;
@@ -217,13 +217,6 @@ fn every_part_builds_in_both_modes(cx: &mut TestAppContext) {
     let build = |workspace: &Entity<Workspace>, row: &str, chip: bool, cx: &mut TestAppContext| {
         workspace.update(cx, |workspace, cx| {
             assert!(cloud_parts(workspace.project_link(row, cx), palette).is_some());
-            // In Gateway mode the row shows inside a Gateway project (`cloud_default.rs`).
-            let default = super::DefaultRow {
-                checked: false,
-                blocked: None,
-                pick: std::rc::Rc::new(|_, _| {}),
-            };
-            assert!(cloud_default_row(workspace.project_cloud(cx), Some(default), palette).is_some());
             assert_eq!(status_slot(workspace.project_link(row, cx), palette).is_some(), chip);
         });
     };
@@ -302,7 +295,7 @@ fn a_missing_github_connection_names_nexuss_connection_and_opens_settings() {
 /// Only a saved script shows a chip, and only while it is checked or after it failed.
 #[test]
 fn the_chip_shows_only_a_saved_script_being_checked_or_failed() {
-    use super::{Chip, chip_of, chip_tip};
+    use super::{Chip, chip_of};
     use crate::models::project_parts_parse::Setup;
     use crate::models::project_store::SetupStatus;
     let setup = |status: Option<SetupStatus>, version: Option<u64>| Setup {
@@ -329,14 +322,6 @@ fn the_chip_shows_only_a_saved_script_being_checked_or_failed() {
         Some(Chip::Verifying)
     );
     assert_eq!(chip_of(&setup(Some(SetupStatus::Failed), Some(5))), Some(Chip::Failed));
-    assert_eq!(
-        chip_tip(&setup(Some(SetupStatus::Failed), Some(5))).as_ref(),
-        "Setup version 5 failed at make db-up. New cloud sessions run it, so their setup fails too. Click to open Setup."
-    );
-    assert_eq!(
-        chip_tip(&setup(Some(SetupStatus::Verifying), Some(5))).as_ref(),
-        "Setup version 5 is being checked on a clean cloud machine. Click to open Setup."
-    );
 }
 
 #[gpui_kit::test]

@@ -12,7 +12,9 @@ fn reminders(events: &[StoredEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match &event.event {
-            WbEvent::Notice { text } if text.contains(" still running after your turn ended: ") => Some(text.clone()),
+            WbEvent::Notice { text, .. } if text.contains(" still running after your turn ended: ") => {
+                Some(text.clone())
+            }
             _ => None,
         })
         .collect()
@@ -66,6 +68,14 @@ async fn a_turn_end_names_each_command_left_running_once_and_terminal_stop_ends_
         .await
         .expect("a turn that ends");
     let events = wait_for(wb, &thread.id, |events| !reminders(events).is_empty()).await;
+    // The turn is over: the server the agent kept still holds the computer, and a cloud machine, awake.
+    let holds = wb.holds();
+    assert!(
+        holds
+            .iter()
+            .any(|hold| hold.title == "sleep 601" && hold.activity == nexus_workbench::awake::Activity::Command),
+        "{holds:?}"
+    );
     let named = reminders(&events);
     assert_eq!(named.len(), 1, "{named:?}");
     assert!(

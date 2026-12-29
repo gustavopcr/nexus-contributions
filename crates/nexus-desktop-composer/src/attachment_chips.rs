@@ -5,7 +5,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -104,20 +103,9 @@ pub fn artifact_chips(
                     .map(|on_remove| ("remove-attachment", tr("Remove"), on_remove)),
             };
             let button = action.map(|(button, label, action)| {
-                div()
-                    .id(ElementId::NamedInteger(button.into(), attachment_id))
-                    .size(px(20.))
-                    .flex_none()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(palette.muted)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(palette.hover).text_color(palette.foreground))
-                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                let id = ElementId::NamedInteger(button.into(), attachment_id);
+                crate::file_card::close_button(id, label, palette)
                     .on_click(move |_, window, cx| action(attachment_id, window, cx))
-                    .child(Icon::new(Lucide::X).size(px(12.)))
                     .into_any_element()
             });
             let kind = nexus_desktop_models::attached_files::kind(&attachment.name);
@@ -144,17 +132,11 @@ pub fn artifact_chips(
             )
             .when_some(open, |card, open| {
                 card.cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new(tr("Open full size")).build(window, cx))
                     .on_click(move |_, window, cx| open(index, window, cx))
             });
             // A card dropped in the composer slides in as an artifact's chip does; a sent message's loads still.
             if arriving {
-                card.with_animation(
-                    ElementId::NamedInteger("file-arrive".into(), attachment_id),
-                    Animation::new(motion::UI_LONG).with_easing(motion::ease_out),
-                    |card, t| card.opacity(t).left(px(8. * (1. - t))),
-                )
-                .into_any_element()
+                crate::file_card::arriving(card, attachment_id).into_any_element()
             } else {
                 card.into_any_element()
             }
@@ -172,7 +154,6 @@ fn artifact_chip(
     on_artifact: Option<OpenArtifact>,
     slot: Option<AnyElement>,
 ) -> Stateful<Div> {
-    let tip: SharedString = format!("{} · {}", reference.kind, reference.version_label()).into();
     let has_slot = slot.is_some();
     h_flex()
         .id(ElementId::NamedInteger(format!("{id}-artifact").into(), attachment_id))
@@ -203,7 +184,15 @@ fn artifact_chip(
                         .size(px(14.))
                         .text_color(palette.foreground),
                 )
-                .child(div().min_w(px(0.)).truncate().child(reference.title.clone()))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(nexus_desktop_ui::tooltip::truncated(
+                            ElementId::NamedInteger("artifact-title".into(), attachment_id),
+                            reference.title.clone(),
+                        )),
+                )
                 .when(!has_slot, |name| {
                     name.child(
                         div()
@@ -215,9 +204,6 @@ fn artifact_chip(
                 .when_some(on_artifact, |name, open| {
                     let reference = reference.clone();
                     name.cursor_pointer()
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(tr("Open · {name}").replace("{name}", &tip)).build(window, cx)
-                        })
                         .on_click(move |_, window, cx| open((*reference).clone(), window, cx))
                 }),
         )
@@ -235,7 +221,7 @@ fn artifact_chip(
                     .text_color(palette.muted)
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.hover).text_color(palette.foreground))
-                    .tooltip(|window, cx| Tooltip::new(tr("Remove")).build(window, cx))
+                    .aria_label(tr("Remove"))
                     .on_click(move |_, window, cx| remove(attachment_id, window, cx))
                     .child(Icon::new(Lucide::X).size(px(12.))),
             )

@@ -95,6 +95,7 @@ impl Session<'_> {
                 }),
             )
             .await
+            .map_err(String::from)
     }
 }
 
@@ -116,7 +117,7 @@ async fn switching_codex_and_claude_code_opus_keeps_files_history_and_the_live_t
     };
 
     let (stop, stopped) = watch::channel(false);
-    let line_out = tokio::spawn(nexus_host::relay::run_with(
+    let line_out = nexus_task::spawn(nexus_host::relay::run_with(
         running.server.clone(),
         sources(&running.root, port),
         stopped,
@@ -209,9 +210,9 @@ async fn switching_codex_and_claude_code_opus_keeps_files_history_and_the_live_t
     let refusal = s
         .switch("claude", "codex", CODEX, "subscription")
         .await
-        .expect_err("cloud Codex needs Team API");
+        .expect_err("cloud Codex on the plan needs the machine's own sign-in first");
     assert!(
-        refusal.contains("Codex") && refusal.contains("personal plan"),
+        refusal.contains("Codex") && refusal.contains("not signed in") && refusal.contains("Team API"),
         "{refusal}"
     );
     assert_eq!(s.check("claude", OPUS, "subscription").await["status"], "running");

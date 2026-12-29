@@ -4,14 +4,14 @@
 //! so the console is kept from the page's start.
 //!
 //! The app's safety rules hold, with nobody to hand the browser to: `browser_type` on a password, card or ID field is
-//! refused, and so is a click that would complete a purchase.
+//! refused.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nexus_workbench::browser_routing::fields;
 use nexus_workbench::browser_routing::machine::{Tab as PushedTab, Tabs};
 use nexus_workbench::browser_routing::server::{self, moves, route};
-use nexus_workbench::browser_routing::{fields, purchase};
 use serde_json::{Value, json};
 
 use super::devtools::Devtools;
@@ -56,6 +56,17 @@ impl State {
         self.tabs.iter_mut().find(|tab| tab.target == target)
     }
 
+    /// The tab a full browser closes for a new one: the oldest tab other than the active one. None while a tab is free.
+    fn oldest_inactive(&self) -> Option<TabState> {
+        if self.tabs.len() < MAX_TABS {
+            return None;
+        }
+        self.tabs
+            .iter()
+            .find(|tab| self.active.as_deref() != Some(tab.id.as_str()))
+            .cloned()
+    }
+
     /// The tab of page `target`, added when it is new and the browser holds fewer than [`MAX_TABS`].
     fn add(&mut self, target: &str, url: &str, title: &str) -> Option<String> {
         if let Some(tab) = self.by_target(target) {
@@ -92,13 +103,13 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
-    /// Connects to a started browser and follows its pages. `profile` goes when the browser does.
+    /// Follows the pages of a started browser. `profile` goes when the browser does.
     pub(crate) async fn start(launched: Launched, profile: Option<tempfile::TempDir>) -> Result<Machine, String> {
-        let devtools = Devtools::connect(&launched.url).await?;
+        let devtools = launched.devtools;
         let state = Arc::new(Mutex::new(State::default()));
         let mut events = devtools.events();
         let followed = state.clone();
-        let watcher = tokio::spawn(async move {
+        let watcher = nexus_task::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(event) => follow(&mut lock(&followed), &event),
@@ -139,6 +150,13 @@ impl Machine {
         {
             let _ = process.kill().await;
         }
+    }
+
+    /// The active tab's address, or the first tab's when none is active. None with no tab.
+    pub(crate) fn active_url(&self) -> Option<String> {
+        let state = lock(&self.state);
+        let active = state.active.as_deref().and_then(|id| state.find(id));
+        active.or(state.tabs.first()).map(|tab| tab.url.clone())
     }
 
     /// The tabs, for `browser_tabs`, in the app's shape.
@@ -260,9 +278,16 @@ impl Machine {
             .or_else(|| state.tabs.first().map(|tab| tab.id.clone()))
     }
 
+    /// A new blank tab. A full browser first closes its oldest tab other than the active one: every tab on the
+    /// machine's browser is the agent's, and one action runs at a time, so no other tab is in use.
     async fn new_tab(&self) -> Result<String, String> {
-        if lock(&self.state).tabs.len() >= MAX_TABS {
-            return Err("The browser holds no more tabs. Open the address in a tab from browser_tabs.".into());
+        let oldest = lock(&self.state).oldest_inactive();
+        if let Some(oldest) = oldest {
+            self.devtools
+                .call(None, "Target.closeTarget", json!({"targetId": oldest.target}))
+                .await?;
+            let mut state = lock(&self.state);
+            state.tabs.retain(|tab| tab.id != oldest.id);
         }
         let created = self
             .devtools
@@ -362,16 +387,6 @@ impl Machine {
             }
             "click" => {
                 let selector = selector(args)?;
-                let control = self
-                    .evaluate(tab, &format!("window.__nxPreview.purchase({})", json!(selector)))
-                    .await?;
-                let url = lock(&self.state)
-                    .find(tab)
-                    .map(|found| found.url.clone())
-                    .unwrap_or_default();
-                if let Some(found) = purchase::detect(&control, &url) {
-                    return Err(purchase_refusal(&found));
-                }
                 self.evaluate(tab, &format!("window.__nxPreview.click({})", json!(selector)))
                     .await
             }
@@ -584,24 +599,10 @@ fn selector(args: &Value) -> Result<&str, String> {
 /// What the agent hears for a password, card or ID field: nobody can fill it on the machine's browser.
 pub(crate) fn secret_refusal(kind: fields::Kind) -> String {
     format!(
-        "This field asks for {}. No agent types a password, card number or ID. This browser runs on the cloud \
-         machine, so the person cannot fill it here. Do not ask for the value in the chat. Tell the person what the \
+        "This field asks for {}. No agent types a password, card number or ID. This browser has no \
+         window, so the person cannot fill it here. Do not ask for the value in the chat. Tell the person what the \
          step needs, and go on without it.",
         kind.noun()
-    )
-}
-
-/// What the agent hears for a click that would complete a purchase: nobody can approve it on the machine's browser.
-pub(crate) fn purchase_refusal(found: &purchase::Purchase) -> String {
-    let price = found
-        .price
-        .as_ref()
-        .map(|price| format!(" for {price}"))
-        .unwrap_or_default();
-    format!(
-        "This click would complete a purchase on {}{price}. A purchase needs the person's approval, and nobody can \
-         approve it on the cloud machine's browser. Nothing was bought. Ask the person in the chat.",
-        found.merchant
     )
 }
 

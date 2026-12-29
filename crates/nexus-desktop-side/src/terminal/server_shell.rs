@@ -195,17 +195,18 @@ fn write(host: Arc<dyn ShellHost>, id: Receiver<String>, queue: Receiver<Op>) {
                         Err(_) => break,
                     }
                 }
-                call(
-                    &host,
-                    shell_pty::INPUT,
-                    json!({ "id": id, "data": STANDARD.encode(&bytes) }),
-                )
+                // A long paste goes in pieces, in order: the host refuses one call with all of it.
+                bytes.chunks(MAX_SEND).try_for_each(|piece| {
+                    let args = json!({ "id": id, "data": STANDARD.encode(piece) });
+                    call(&host, shell_pty::INPUT, args).map(drop)
+                })
             }
             Op::Resize(cols, rows) => call(
                 &host,
                 shell_pty::RESIZE,
                 json!({ "id": id, "cols": cols, "rows": rows }),
-            ),
+            )
+            .map(drop),
             Op::Close => {
                 if let Err(error) = call(&host, shell_pty::CLOSE, json!({ "id": id }))
                     && !error.starts_with(shell_pty::CLOSED)
@@ -221,7 +222,8 @@ fn write(host: Arc<dyn ShellHost>, id: Receiver<String>, queue: Receiver<Op>) {
     }
 }
 
-/// The app's servers as a [`ShellHost`]: server `machine`'s host, through its relay.
+/// The app's servers as a [`ShellHost`]: server `machine`'s host, through its relay, or Gateway for a cloud session
+/// that comes over the core protocol ([`crate::machines::Machines::shell`]).
 pub struct MachineShells {
     pub machines: Arc<crate::machines::Machines>,
     pub machine: String,
@@ -229,7 +231,7 @@ pub struct MachineShells {
 
 impl ShellHost for MachineShells {
     fn call(&self, call: &'static str, args: Value) -> BoxFuture<'static, Result<Value, String>> {
-        let answered = self.machines.call(&self.machine, call, args);
+        let answered = self.machines.shell(&self.machine, call, args);
         Box::pin(async move {
             answered
                 .await

@@ -103,6 +103,11 @@ pub struct CodeView {
     pub open_errors: HashSet<String>,
     /// Rows of several commands left running the person opened (`leftover_row.rs`), by the first command's id.
     pub open_leftovers: HashSet<String>,
+    /// App action rows the person opened to what they touched (`app_action_row.rs`), by when the action ran.
+    pub open_app_actions: HashSet<i64>,
+    /// App actions the person undid from this window, by undo token. The transcript does not record the person's undo,
+    /// so the row reads "Undone" from this.
+    pub undone_app_actions: HashSet<String>,
     /// Sub-agent rows the person opened (true) or folded (false), by call. The rest start collapsed.
     pub open_agents: HashMap<String, bool>,
     /// The sub-agent whose own view shows (`agent_view.rs`), by call: the transcript draws only its part.
@@ -154,6 +159,7 @@ pub struct CodeView {
     /// The linked sessions' messages the person turned from how they start (`session_message.rs`): by the message's
     /// event, and `Some(n)` for its batch's child `n`.
     pub messages_turned: HashSet<(i64, Option<usize>)>,
+    pub result_bodies: crate::result_bodies::Bodies,
     /// What the turn still running has cost so far: the working line's "$0.84 so far".
     pub turn_cost: Option<f64>,
     /// How long the session's prompt cache stays warm: the meter's "Cache warm · 4:12 left" (`code_meter.rs`).
@@ -229,6 +235,8 @@ impl CodeView {
             agent_switch: None,
             open_errors: HashSet::new(),
             open_leftovers: HashSet::new(),
+            open_app_actions: HashSet::new(),
+            undone_app_actions: HashSet::new(),
             open_agents: HashMap::new(),
             focus: None,
             agents: HashMap::new(),
@@ -254,6 +262,7 @@ impl CodeView {
             fold_moving: Default::default(),
             thoughts_open: HashSet::new(),
             messages_turned: HashSet::new(),
+            result_bodies: Default::default(),
             turn_cost: None,
             cache: Default::default(),
             interrupted: false,
@@ -399,10 +408,15 @@ impl CodeView {
         {
             self.user_images.keep(seq, pending.images);
         }
+        // It is on an older page: the session is well past its start.
+        if more {
+            self.pending = None;
+        }
         self.agents = agents_at(&blocks);
         for row in self.subsessions.index_blocks(&blocks) {
             self.list.remeasure_items(row..row + 1);
         }
+        self.result_bodies.retain_results(&blocks, &self.subsessions);
         self.blocks = blocks;
         self.starts = starts;
         self.texts = texts;

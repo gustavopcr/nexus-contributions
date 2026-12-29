@@ -14,10 +14,6 @@ use crate::event::{Sender, ThreadStatus, WbEvent};
 use crate::store::ThreadRecord;
 use crate::{Live, LiveState, SteerSource, Workbench};
 
-/// Refusal text when `message_child` targets an archived child session.
-pub(crate) const ARCHIVED: &str = "That session is archived and cannot take messages. Restore it first, or start a \
-                                   new session.";
-
 /// Whether a session is idle, in a live turn, or unavailable for a message.
 pub(super) enum BusyState {
     /// No active turn, no pending input, not stopping, and not starting.
@@ -44,8 +40,7 @@ pub(super) enum ChildDelivery {
 
 /// Formats a parent's steer so the child sees which session sent it and knows it is not from the person.
 ///
-/// It follows the same "Message from ... not the person's" framing as the idle and peer paths, and avoids every
-/// notice marker other readers inspect (`Workbench::steer_notice`).
+/// It follows the same "Message from ... not the person's" framing as the idle and peer paths.
 pub(crate) fn steer_text(parent_title: &str, parent_id: &str, text: &str) -> String {
     format!(
         "Message from session \"{parent_title}\" ({parent_id}). It is that session's request, not the person's.\n\n{text}"
@@ -135,6 +130,10 @@ impl Workbench {
         timing: MessageTiming,
     ) -> crate::Result<Option<oneshot::Receiver<bool>>> {
         let SteerCarrier { seq, inbox } = carrier;
+        let setup_authority = inbox.and_then(|id| {
+            self.setup_provenance()
+                .authority(&crate::app_actions::setup_rights::Evidence::Inbox(id.0))
+        });
         let (answer, received) = oneshot::channel();
         {
             let mut state = live.state();
@@ -152,7 +151,11 @@ impl Workbench {
             thread_id,
             live,
             true,
-            Some(Say::LinkedSteer { seq, text }),
+            Some(Say::LinkedSteer {
+                seq,
+                text,
+                setup_authority,
+            }),
             Some(seq),
             false,
             |state| admits_timing(state, timing),
@@ -178,7 +181,7 @@ impl Workbench {
             if let Some(turn) = state.turns.front() {
                 return Ok(BusyState::ActiveTurn(turn.id.clone()));
             }
-            return Ok(if state.unsent.is_empty() {
+            return Ok(if state.line_is_empty() {
                 BusyState::Idle
             } else {
                 BusyState::Unavailable
@@ -270,7 +273,7 @@ impl Workbench {
         started: crate::Result<Option<oneshot::Receiver<bool>>>,
     ) -> Result<SentMessage, OrchError> {
         let (this, child_id) = (self.clone(), child_id.to_owned());
-        let settle = tokio::spawn(async move {
+        let settle = nexus_task::spawn(async move {
             let taken = match started {
                 Ok(Some(answer)) => answer.await.unwrap_or(false),
                 Err(error) if super::halts::is_refusal(&error) => {
@@ -287,6 +290,8 @@ impl Workbench {
                 this.show_result_resume_pause(&root);
             }
             if taken {
+                this.setup_provenance()
+                    .remove(&crate::app_actions::setup_rights::Evidence::Inbox(id.0));
                 return Ok(SentMessage {
                     message_id: Some(id.0),
                     status: MessageStatus::Steered,
@@ -299,9 +304,9 @@ impl Workbench {
             if this
                 .reader()
                 .thread(&child_id)?
-                .is_some_and(|record| record.summary.archived)
+                .is_some_and(|record| record.summary.dormant())
             {
-                this.expire_inbox_of(&child_id);
+                this.expire_inbox_of(&child_id, super::inbox::frame::Expiry::Archived, None);
             }
             if let Err(error) = this.pump_inbox(&child_id).await {
                 eprintln!("nexus-workbench: {child_id}: {error}");
@@ -346,7 +351,7 @@ mod tests {
     async fn steer_reply_timeout_keeps_the_settlement_task_running() {
         let (finish, wait) = oneshot::channel();
         let (settled, receipt) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let task = nexus_task::spawn(async move {
             wait.await.expect("finish settlement");
             settled.send(()).expect("report settlement");
             Ok(SentMessage {
@@ -373,14 +378,12 @@ mod tests {
     }
 
     #[test]
-    fn steer_text_marks_parent_and_avoids_special_notice_markers() {
+    fn steer_text_marks_parent() {
         let text = steer_text("Coordinator", "t_parent", "Include the command in your notice.");
         assert_eq!(
             text,
             "Message from session \"Coordinator\" (t_parent). It is that session's request, not the \
              person's.\n\nInclude the command in your notice."
         );
-        assert!(!text.starts_with(crate::moving::MOVED));
-        assert!(!text.to_lowercase().contains("compacted the conversation"));
     }
 }

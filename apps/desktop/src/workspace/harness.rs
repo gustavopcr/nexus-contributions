@@ -1,5 +1,6 @@
 //! New-session harness readiness and the native Nexus installer.
 use gpui_kit::prelude::*;
+use nexus_remote::machine::Status;
 use nexus_workbench::api::AgentInfo;
 use nexus_workbench::event::SessionAgent;
 
@@ -8,11 +9,7 @@ pub(super) use nexus_desktop_new_session::harness::{RemoteHarness, install_comma
 
 impl Workspace {
     pub(super) fn harness_machine(&self) -> Option<&str> {
-        self.code_form
-            .project
-            .as_ref()
-            .and_then(|id| self.projects.iter().find(|project| &project.id == id))
-            .and_then(|project| project.machine.as_deref())
+        super::run_place::start_project(self).and_then(|project| project.machine.as_deref())
     }
 
     /// Whether a new session here can run `agent`. On a cloud or remote machine, any agent that is not `local_only`
@@ -36,30 +33,43 @@ impl Workspace {
         super::code_picker::target_machine(session.is_some(), session.flatten(), self.harness_machine())
     }
 
+    /// Whether the open session's cloud machine is away, and the server takes the change for it. The picker then lists
+    /// what a new cloud session's does: a machine that sleeps cannot say what it has.
+    pub(super) fn picker_machine_away(&self) -> bool {
+        let View::Code(view) = &self.view else {
+            return false;
+        };
+        self.cloud_machine_of_session(&view.id)
+            .is_some_and(|machine| !matches!(machine.status, Status::Connected { .. }) && self.tells_settings(machine))
+    }
+
     pub(super) fn picker_harness_info(&self, agent: SessionAgent) -> Option<&AgentInfo> {
-        match self.picker_machine() {
-            Some(machine) => self
-                .code_form
-                .harness
-                .as_ref()
-                .filter(|snapshot| snapshot.machine == machine)
-                .and_then(|snapshot| snapshot.agents.iter().find(|info| info.agent == agent)),
-            None => self.code_agents.iter().find(|info| info.agent == agent),
-        }
+        let here = || self.code_agents.iter().find(|info| info.agent == agent);
+        let Some(machine) = self.picker_machine() else {
+            return here();
+        };
+        let read = self
+            .code_form
+            .harness
+            .as_ref()
+            .filter(|snapshot| snapshot.machine == machine)
+            .and_then(|snapshot| snapshot.agents.iter().find(|info| info.agent == agent));
+        read.or_else(|| self.picker_machine_away().then(here).flatten())
     }
 
     pub(super) fn picker_harness_waiting(&self) -> bool {
-        self.picker_machine().is_some_and(|machine| {
-            self.code_form
-                .harness
-                .as_ref()
-                .filter(|snapshot| snapshot.machine == machine)
-                .is_none_or(|snapshot| snapshot.waiting())
-        })
+        !self.picker_machine_away()
+            && self.picker_machine().is_some_and(|machine| {
+                self.code_form
+                    .harness
+                    .as_ref()
+                    .filter(|snapshot| snapshot.machine == machine)
+                    .is_none_or(|snapshot| snapshot.waiting())
+            })
     }
 
     pub(super) fn picker_harness_error(&self) -> Option<&str> {
-        let machine = self.picker_machine()?;
+        let machine = self.picker_machine().filter(|_| !self.picker_machine_away())?;
         self.code_form
             .harness
             .as_ref()
@@ -68,7 +78,8 @@ impl Workspace {
     }
 
     pub(super) fn refresh_picker_harness(&mut self, cx: &mut Context<Self>) {
-        self.refresh_harness_for(self.picker_machine(), cx);
+        let machine = self.picker_machine().filter(|_| !self.picker_machine_away());
+        self.refresh_harness_for(machine, cx);
     }
 
     pub(super) fn launch_harness_info(&self, agent: SessionAgent) -> Option<&AgentInfo> {
@@ -85,6 +96,21 @@ impl Workspace {
         self.code_agents.iter().find(|info| info.agent == agent)
     }
 
+    /// A first New session starts on Claude Code. When this computer has no Claude Code but has another agent, the
+    /// form takes that agent, so the first send does not stop on an install the person may not need.
+    pub(super) fn default_to_installed_agent(&mut self) {
+        if !matches!(self.view, View::NewCode) || self.cloud_ui.on || self.harness_machine().is_some() {
+            return;
+        }
+        let agents = &self.code_agents;
+        self.code_form.take_installed_default(|agent| {
+            agents
+                .iter()
+                .find(|info| info.agent == agent)
+                .map(|info| info.path.is_some())
+        });
+    }
+
     pub(super) fn refresh_harness(&mut self, cx: &mut Context<Self>) {
         self.refresh_harness_for(self.harness_machine().map(str::to_owned), cx);
     }
@@ -99,6 +125,7 @@ impl Workspace {
                     if let Ok(agents) = answer.await {
                         let _ = this.update(cx, |this, cx| {
                             this.code_agents = agents;
+                            this.default_to_installed_agent();
                             cx.notify();
                         });
                     }

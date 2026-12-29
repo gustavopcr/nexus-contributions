@@ -36,7 +36,7 @@ fn fixture(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContex
         let mut machine = tests::machine("cm_1", "cs_1", CloudState::Sleeping);
         machine.read = false;
         machine.info.title = Some(TITLE.into());
-        workspace.cloud_machines = vec![machine];
+        workspace.set_cloud_machines(vec![machine]);
         let view = crate::workspace::code_view::new_code_view("cs_1".into(), window, cx);
         workspace.view = View::Code(view);
         workspace
@@ -97,7 +97,7 @@ fn a_deleted_cloud_row_leaves_on_the_click_and_stays_folded_until_its_machine_is
 
     // The machine was read: its row goes by the session's id there, and stays folded on the same clock.
     workspace.update(cx, |workspace, cx| {
-        workspace.cloud_machines[0].info.thread_id = Some("t_1".into());
+        workspace.edit_cloud_machines(|machines| machines[0].info.thread_id = Some("t_1".into()));
         Ending::follow(workspace, cx);
     });
     assert!(row(&workspace, "t_1", FOLDED, cx).is_some_and(|row| row.leaving && row.height == 0.));
@@ -129,7 +129,57 @@ fn commits_on_no_remote_bring_the_row_back_and_ask(cx: &mut TestAppContext) {
     assert!(row(&workspace, "cs_1", Duration::ZERO, cx).is_some_and(|row| !row.leaving));
     assert_eq!(notice(&workspace, cx), None, "the question answers instead");
     workspace.read_with(cx, |workspace, _| {
-        assert!(workspace.cloud_ui.questions.first().is_some());
+        assert!(workspace.cloud_ui.questions.shown().is_some());
         assert!(!workspace.cloud_ui.ending.holds("cm_1"), "Delete anyway can go");
+    });
+}
+
+#[gpui_kit::test]
+fn a_machine_that_could_not_be_checked_asks_instead_of_failing(cx: &mut TestAppContext) {
+    let (workspace, cx) = fixture(cx);
+    delete(&workspace, cx);
+    answer(
+        &workspace,
+        Ok(Ended::Unchecked(crate::cloud::Unchecked::NotRunning)),
+        cx,
+    );
+    assert!(row(&workspace, "cs_1", Duration::ZERO, cx).is_some_and(|row| !row.leaving));
+    assert_eq!(notice(&workspace, cx), None, "no failure: the question answers instead");
+    workspace.read_with(cx, |workspace, _| {
+        let shown = workspace.cloud_ui.questions.shown().expect("a question");
+        assert!(shown.text.contains("isn\u{2019}t running"), "{}", shown.text);
+        assert_eq!(shown.machines, ["cm_1"]);
+        assert!(!workspace.cloud_ui.ending.holds("cm_1"), "Delete anyway can go");
+    });
+}
+
+#[gpui_kit::test]
+fn a_deleted_session_leaves_no_local_record_and_no_late_read_brings_it_back(cx: &mut TestAppContext) {
+    let (workspace, cx) = fixture(cx);
+    let listed = || {
+        let session = tests::session("t_1", "p", None);
+        vec![tests::project("p", Some("cm_1"), vec![session])]
+    };
+    workspace.update(cx, |workspace, cx| {
+        workspace.edit_cloud_machines(|machines| machines[0].info.thread_id = Some("t_1".into()));
+        workspace.projects = listed();
+        let place = crate::workspace::cloud_outgoing::Place::Transcript;
+        workspace.sending("t_1", "m_1".into(), "And the tests".into(), None, place, cx);
+    });
+    delete(&workspace, cx);
+    // The machine can leave the list before the delete answers.
+    workspace.update(cx, |workspace, _| workspace.set_cloud_machines(Vec::new()));
+    answer(&workspace, Ok(Ended::Gone), cx);
+    workspace.update(cx, |workspace, _| {
+        assert!(
+            workspace.projects.is_empty(),
+            "the count and the recents follow at once"
+        );
+        assert_eq!(workspace.cloud_ui.sessions.sent_to().count(), 0);
+
+        // A read that began before the delete lands now.
+        let mut late = listed();
+        workspace.code_state.gateway_tree.nest(&mut late);
+        assert!(late.is_empty(), "it does not come back");
     });
 }

@@ -6,17 +6,17 @@
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use nexus_desktop_models::projects_mode::ProjectsMode;
-use nexus_desktop_sessions::code::CodeProject;
 use nexus_desktop_ui::buttons::glyph;
 use nexus_desktop_ui::i18n::tr;
 use nexus_desktop_ui::menu::{menu_box, menu_divider, menu_item_hover};
 use nexus_desktop_ui::palette::Palette;
+use nexus_desktop_ui::tooltip::Tip as _;
+use nexus_session_types::code_sessions::CodeProject;
 
 use crate::rows::{ROW, ROW_TEXT, menu_row, menu_row_still, small_button};
 
@@ -69,6 +69,21 @@ pub fn local_tag(palette: Palette) -> AnyElement {
         .text_color(palette.faint)
         .child(glyph(Lucide::Laptop, palette.faint).size(px(12.)))
         .child(tr("local"))
+        .into_any_element()
+}
+
+/// A session on one of the person's servers, in a Gateway group: "On devbox" (design `pag_CAq2QUD3PExg`).
+pub fn server_tag(name: &str, palette: Palette) -> AnyElement {
+    h_flex()
+        .id("session-server-tag")
+        .debug_selector(|| "session-server-tag".into())
+        .flex_none()
+        .gap(px(4.))
+        .items_center()
+        .text_size(px(11.))
+        .text_color(palette.faint)
+        .child(glyph(Lucide::Server, palette.faint).size(px(12.)))
+        .child(tr("On {name}").replace("{name}", name))
         .into_any_element()
 }
 
@@ -198,7 +213,7 @@ fn delete_row(offline: bool, can_delete: bool, delete: OnClick, palette: Palette
                 .debug_selector(|| "project-delete-gateway-off".into())
                 .opacity(0.4)
                 .cursor_default()
-                .tooltip(move |window, cx| Tooltip::new(tr(why)).build(window, cx))
+                .tip_disabled(tr(why))
                 .on_click(|_, _, cx| cx.stop_propagation())
         }
         None => {
@@ -329,7 +344,7 @@ pub fn hidden_row(id: &str, name: String, on_show: OnClick, palette: Palette) ->
                 Lucide::Eye,
                 palette,
             )
-            .tooltip(|window, cx| Tooltip::new(tr("Show in the sidebar")).build(window, cx))
+            .tip_icon(tr("Show in the sidebar"))
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
                 on_show(event, window, cx);

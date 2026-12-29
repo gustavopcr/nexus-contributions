@@ -359,6 +359,29 @@ async fn a_cloud_child_keeps_the_parents_checks() {
     assert!(s.gateway.starts.lock().expect("starts").is_empty());
 }
 
+/// Gateway takes a prompt of 100,000 characters, so a long one reaches it whole; only a longer one is refused here.
+#[tokio::test]
+async fn a_cloud_childs_prompt_is_as_long_as_gateway_takes() {
+    let s = setup("long", true, &["ns_1"], "acceptEdits");
+    gateway_start(&s, child(&"x".repeat(100_000), None))
+        .await
+        .expect("started");
+    let sent = s
+        .gateway
+        .starts
+        .lock()
+        .expect("starts")
+        .last()
+        .expect("a start")
+        .prompt
+        .len();
+    assert_eq!(sent, 100_000);
+    let refused = gateway_start(&s, child(&"x".repeat(100_001), None))
+        .await
+        .expect_err("too long");
+    assert_eq!(refused.code, OrchCode::BadInput);
+}
+
 /// A Gateway session id: `cs_` and 40 hex digits.
 const ID: &str = "cs_abcabcabcabcabcabcabcabcabcabcabcabcabca";
 
@@ -366,7 +389,7 @@ const ID: &str = "cs_abcabcabcabcabcabcabcabcabcabcabcabcabca";
 async fn gateway_sessions_post_the_start_and_read_a_refusal() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
-    let (url, server) = crate::agent_launch::tests::fake_gateway(move |path, body| {
+    let (url, server) = crate::agent_launch::test_gateway::fake_gateway(move |path, body| {
         log.lock().expect("log").push((path.to_string(), body.to_string()));
         match path {
             "/v1/sessions" if body.contains("\"full\"") => (
@@ -455,7 +478,7 @@ fn tool_text(answer: &Value) -> Value {
 }
 
 async fn tool(s: &Setup, name: &str, args: Value) -> Value {
-    match crate::orchestra::tools::call(&s.workbench, "t_parent", name, Some(&args)).await {
+    match crate::orchestra::tools::call(&s.workbench, "t_parent", name, Some(&args), None).await {
         Some(crate::orchestra::tools::Call::Now(answer)) => answer,
         _ => panic!("{name} did not answer now"),
     }
@@ -615,6 +638,119 @@ async fn a_cloud_wait_names_only_its_own_children() {
         .await
         .expect_err("not yours");
     assert_eq!(refused.code, OrchCode::NotYourSession);
+}
+
+#[tokio::test]
+async fn a_failed_mixed_wait_leaves_the_cloud_result_for_the_next_wait() {
+    let s = setup("failed-mixed-wait", true, &["ns_1"], "acceptEdits");
+    running_child(&s).await;
+    s.gateway.history.lock().expect("history").insert(
+        "t_cloud".into(),
+        json!({"enabled": true, "events": turn_end(3, "Built.")}),
+    );
+    // The cloud wait reads cs_1's result; the local wait then refuses cs_other.
+    let mixed = Wait {
+        session_ids: Some(vec!["cs_1".into(), "cs_other".into()]),
+        timeout: Duration::from_secs(1),
+        mode: WaitMode::All,
+    };
+    let refused = s
+        .workbench
+        .wait_with_cloud("t_parent", mixed)
+        .await
+        .expect_err("not yours");
+    assert_eq!(refused.code, OrchCode::NotYourSession);
+    let wait = Wait {
+        session_ids: Some(vec!["cs_1".into()]),
+        timeout: Duration::from_secs(1),
+        mode: WaitMode::All,
+    };
+    let answer = s.workbench.wait_with_cloud("t_parent", wait).await.expect("wait");
+    assert_eq!(answer.results.len(), 1, "{answer:?}");
+    assert_eq!(answer.results[0].last_message, "Built.");
+}
+
+/// An agent stops a cloud child and never archives one: the archive deletes the conversation.
+#[tokio::test]
+async fn archive_session_refuses_a_cloud_child_and_its_conversation_stays() {
+    let s = setup("archive", true, &["ns_1"], "acceptEdits");
+    running_child(&s).await;
+    s.gateway.history.lock().expect("history").insert(
+        "t_cloud".into(),
+        json!({"enabled": true, "events": turn_end(3, "The build is green.")}),
+    );
+
+    let refused = tool(&s, "archive_session", json!({"session_id": "cs_1"})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert_eq!(tool_text(&refused), json!({"code": "failed", "message": NO_ARCHIVE}));
+    assert!(NO_ARCHIVE.contains("stop_session"), "it says what to do");
+    assert!(s.gateway.stops.lock().expect("stops").is_empty(), "nothing changed");
+    assert_eq!(s.workbench.cloud_children("t_parent").expect("children").len(), 1);
+
+    // What the refusal says to do ends the session, and what it said is still there to read.
+    let stopped = tool(&s, "stop_session", json!({"session_id": "cs_1"})).await;
+    assert_ne!(stopped["isError"], true, "{stopped}");
+    assert_eq!(s.gateway.stops.lock().expect("stops").clone(), ["cs_1"]);
+    let wait = Wait {
+        session_ids: Some(vec!["cs_1".into()]),
+        mode: WaitMode::All,
+        timeout: Duration::from_secs(5),
+    };
+    let answer = s.workbench.wait_with_cloud("t_parent", wait).await.expect("waited");
+    assert_eq!(answer.results.len(), 1);
+    assert_eq!(answer.results[0].last_message, "The build is green.");
+
+    // Another session's cloud child is still not this one's to archive.
+    let refused = s.workbench.archive_cloud_child("t_parent", "cs_other");
+    assert_eq!(refused.code, OrchCode::NotYourSession);
+}
+
+/// At the limit of kept machines only the person can make a place. The agent reads what to tell them, not what the
+/// person reads for a start of their own ("Archive a cloud session first"), which it is not allowed to do.
+#[tokio::test]
+async fn a_start_at_the_machine_limit_says_what_to_tell_the_person() {
+    let s = setup("machine-limit", true, &["ns_1"], "acceptEdits");
+    *s.gateway.refuse.lock().expect("refuse") = Some(CloudRefusal {
+        status: 429,
+        code: Some(MACHINE_LIMIT.into()),
+        message: words::start_refusal(429, Some(MACHINE_LIMIT)).into(),
+    });
+    let refused = gateway_start(&s, child("Build it.", None))
+        .await
+        .expect_err("no place left");
+    assert_eq!(refused.gateway_code.as_deref(), Some(MACHINE_LIMIT));
+    assert_eq!(refused.message, MACHINE_LIMIT_WORDS);
+    assert!(refused.message.contains("Do not try again"));
+    assert!(s.gateway.starts.lock().expect("starts").is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_cloud_child_with_no_machine_removes_its_row() {
+    let s = setup("forget", true, &["ns_1"], "acceptEdits");
+    let started = gateway_start(&s, child("Render the pack.", None))
+        .await
+        .expect("started");
+    let root = s.dir.join("attachments");
+
+    // Its machine is gone, so the app's Delete reaches the store with the child's own id (`wb_thread_delete`).
+    let left = s
+        .workbench
+        .delete_thread_and_attachments(&started.id, false, Ok(root.clone()))
+        .await
+        .expect("deleted");
+    assert_eq!(left, None);
+    assert!(s.workbench.store().reader().cloud_children().expect("read").is_empty());
+    // Its parent and Gateway's session are not touched.
+    assert!(s.workbench.record("t_parent").is_ok());
+    assert!(s.gateway.stops.lock().expect("stops").is_empty());
+
+    // A second delete finds nothing, as for any session.
+    let again = s
+        .workbench
+        .delete_thread_and_attachments(&started.id, false, Ok(root))
+        .await
+        .expect_err("gone");
+    assert_eq!(again, format!("No session {}.", started.id));
 }
 
 fn placed(location: placement::Location, device: Option<&str>) -> placement::Placement {

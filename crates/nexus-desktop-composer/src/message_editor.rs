@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -24,6 +23,7 @@ use nexus_desktop_sessions::runs::Runs;
 use nexus_desktop_ui::composer_parts as composer;
 use nexus_desktop_ui::palette::Palette;
 use nexus_desktop_ui::tokens;
+use nexus_desktop_ui::tooltip::Tip as _;
 use serde_json::{Value, json};
 
 /// How far the turns after an edited message fade while the editor is open: still readable, plainly set aside.
@@ -84,7 +84,7 @@ impl EditAttachments {
         let add = {
             let view = view.clone();
             composer::attach_ring("edit-attach", false, palette)
-                .tooltip(|window, cx| Tooltip::new("Attach images or files").build(window, cx))
+                .tip_icon("Attach images or files")
                 .on_click(move |_, _, cx| pick(view.clone(), slot, cx))
                 .into_any_element()
         };
@@ -183,10 +183,14 @@ fn pick<V: 'static>(view: gpui_kit::WeakEntity<V>, slot: Slot<V>, cx: &mut App) 
 
 /// Send an edited message to a Code session or a side chat once its rewind is done, as their composers send: images
 /// whole, files through `nexus_workbench` (a large one in pieces first, `attachments::sendable_files`). Without files it
-/// is the plain `wb_send`, so an older host takes it.
+/// is the plain `wb_send`, so an older host takes it. Words alone go to the server that has a cloud session, as a message
+/// from the composer does.
 pub async fn send_edited(runs: Runs, thread: String, text: String, draft: Draft) -> Result<Value, String> {
     let images = attachments::session_images(&draft);
     if draft.files.is_empty() {
+        if images.is_empty() && runs.send_again(&thread, &text).await? {
+            return Ok(Value::Null);
+        }
         return runs
             .call("wb_send", json!({"threadId": thread, "text": text, "images": images}))
             .await
@@ -234,18 +238,11 @@ pub async fn upload_files(
     .await
 }
 
-/// Rewrite queued message `seq` with `text` and what the edit attached: files uploaded as a sent message's are
-/// (`upload_files`), then one `wb_queue_edit` that also lets the queue go.
+/// Rewrite a queued message and let the queue go after uploading its new attachments.
 pub async fn save_with(runs: Runs, thread: String, seq: i64, text: String, draft: Draft) -> Result<(), String> {
     let images = attachments::session_images(&draft);
     let files = upload_files(&runs, &thread, &draft).await?;
-    runs.call(
-        "wb_queue_edit",
-        json!({"threadId": thread, "seq": seq, "text": text, "images": images, "files": files}),
-    )
-    .await
-    .unwrap_or_else(|_| Err("The rewrite's answer was lost. Read the queue before you try again.".into()))
-    .map(drop)
+    runs.queue_edit_attached(thread, seq, text, images, files).await
 }
 
 /// How far the composer fades while a message is edited.
@@ -510,7 +507,7 @@ pub fn quiet(composer: AnyElement) -> AnyElement {
         .w_full()
         .child(div().w_full().opacity(QUIET_OPACITY).child(composer))
         .child(div().absolute().inset_0().occlude())
-        .tooltip(|window, cx| Tooltip::new("Finish or cancel the edit to write here").build(window, cx))
+        .tip_disabled("Finish or cancel the edit to write here")
         .into_any_element()
 }
 

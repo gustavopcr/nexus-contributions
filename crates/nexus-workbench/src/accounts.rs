@@ -15,12 +15,17 @@
 //! keeps its own one, with the person's instructions and skills, and gets the account's token in its environment.
 //! Its id starts with `c_`. [`list`] leaves it out, and no session moves to or from it on its own ([`crate::rotate`]).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use nexus_local_agents::remove_env_var;
 
 use serde::{Deserialize, Serialize};
 
 use crate::event::{SessionAgent, SessionKind};
 use crate::harness::harness;
+
+pub(crate) mod launch;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -39,6 +44,10 @@ pub struct Choice {
     pub skip: Vec<Option<String>>,
 }
 
+/// The plan account that a start names. The session stays on it, as a subsession on one that its agent named does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NamedAccount(pub Option<String>);
+
 /// The service's call that takes the [`Choice`] list again, after Settings saved it.
 pub const SERVICE_CALL: &str = "host_accounts";
 
@@ -49,6 +58,15 @@ pub fn account_variable(agent: SessionAgent) -> Option<&'static str> {
         SessionKind::Coding(coding) => coding.entry().profile.var,
         SessionKind::Nexus => Some("NEXUS_CONFIG_DIR"),
         SessionKind::Acp => None,
+    }
+}
+
+/// Sets the selected account's profile in a child's environment.
+/// On Windows, clear other spellings before inserting the selected path.
+pub fn set_account_dir_env(env: &mut HashMap<String, String>, agent: SessionAgent, dir: &Path) {
+    if let Some(name) = account_variable(agent) {
+        remove_env_var(env, name);
+        env.insert(name.into(), dir.to_string_lossy().into_owned());
     }
 }
 
@@ -116,6 +134,17 @@ pub fn memory_profiles(
     }
     profiles
 }
+
+/// The non-secret identifier shown in plan usage reports and MCP start results.
+pub(crate) fn public_id(account: Option<&str>) -> String {
+    match account {
+        None => OWN.into(),
+        Some(id) if valid_id(id) => id.into(),
+        Some(id) => uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, id.as_bytes()).to_string(),
+    }
+}
+
+pub(crate) const OWN: &str = "own";
 
 /// An id `add` makes: `a_` and the time it was made, in milliseconds, so the folders' names sort oldest first.
 pub fn valid_id(id: &str) -> bool {
@@ -310,10 +339,25 @@ fn holds_login(agent: SessionAgent, dir: &Path) -> bool {
     dir.is_dir() && files.iter().any(|file| dir.join(file).is_file())
 }
 
+/// No login files in an extra profile that uses the agent's file-based defaults.
+pub(crate) fn missing_login(agent: SessionAgent, dir: &Path) -> bool {
+    if holds_login(agent, dir) {
+        return false;
+    }
+    // A configuration can select a different credential source. On macOS, Claude also uses the keychain.
+    match agent {
+        SessionAgent::Claude => !cfg!(target_os = "macos") && dir.join("settings.json").symlink_metadata().is_err(),
+        SessionAgent::Codex => dir.join("config.toml").symlink_metadata().is_err(),
+        _ => false,
+    }
+}
+
 /// A new account of `agent` in `root`, sharing what `home` (the agent's own folder) has. It is signed out until the
 /// agent's login runs with its folder.
 pub fn add(root: &Path, agent: SessionAgent, home: &Path) -> Result<String> {
-    crate::local_acp::require_builtin(agent)?;
+    if !harness(agent).creates_account_dirs() {
+        return Err("Account folders are unavailable for this agent.".into());
+    }
     let id = format!("a_{}", crate::now_ms());
     let parent = root.join(agent.as_str());
     let dir = parent.join(&id);
@@ -394,13 +438,46 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Removes the account's folder: its links, never what they point to. A linked account loses only its link file:
 /// the profile it names is the person's.
 pub fn remove(root: &Path, agent: SessionAgent, id: &str) -> Result<()> {
+    remove_with_sign_out(root, agent, id, |_| Ok(()))
+}
+
+/// Signs out a managed profile and removes it while holding the account's removal lock.
+pub fn remove_with_sign_out(
+    root: &Path,
+    agent: SessionAgent,
+    id: &str,
+    sign_out: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let _lock = valid_id(id).then(|| launch::for_removal(root, agent, id)).transpose()?;
     if let Some(profile) = linked(root, agent, id) {
         forget(root, agent, &profile)?;
         return std::fs::remove_file(link_file(root, agent, id))
             .map_err(|error| format!("Could not forget the account: {error}"));
     }
-    std::fs::remove_dir_all(dir(root, agent, id)?)
-        .map_err(|error| format!("Could not remove the account's folder: {error}"))
+    let dir = dir(root, agent, id)?;
+    sign_out(&dir)?;
+    std::fs::remove_dir_all(dir).map_err(|error| format!("Could not remove the account's folder: {error}"))
+}
+
+impl crate::Workbench {
+    /// The accounts and rotation of `agent` as they are now. None: its sessions know one login only.
+    pub fn account_choice_of(&self, agent: SessionAgent) -> Option<Choice> {
+        self.accounts_root().ok()?;
+        let rotation = self.rotation_of(agent)?;
+        Some(Choice {
+            agent,
+            account: rotation.active.clone(),
+            rotate: !rotation.manual,
+            skip: rotation.skip.clone(),
+        })
+    }
+}
+
+/// Whether a session of `agent` on its plan can go on with another account once it has started.
+pub fn moves_sessions(agent: SessionAgent) -> bool {
+    harness(agent)
+        .accounts()
+        .is_some_and(|folders| folders.moves_running_session)
 }
 
 #[cfg(test)]
@@ -411,6 +488,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-accounts-{name}-{}", crate::now_ms()));
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         dir
+    }
+
+    #[test]
+    fn custom_acp_account_creation_is_refused_before_creating_a_directory() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let root = dir.path().join("accounts");
+        let refusal = add(&root, SessionAgent::Acp, dir.path()).expect_err("custom ACP has no account folders");
+        assert!(refusal.contains("Account folders"));
+        assert!(!root.exists());
+
+        let id = add(&root, SessionAgent::Nexus, dir.path()).expect("built-in fallback account");
+        assert!(root.join("nexus").join(id).is_dir());
     }
 
     #[test]

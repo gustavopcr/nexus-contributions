@@ -1,7 +1,7 @@
 //! The model panel's frame: the search and the list on the left with the keys under them, the picked row's detail on
 //! the right, frosted over the screen's art. While the agents and models are read it is one line instead
 //! (`render_model_status`). The window builds the list, the search field and the detail, and closes the panel on a
-//! click outside it ([`NewSessionHost::dismiss_model_panel`]).
+//! click outside it ([`ModelPanelHost::dismiss_model_panel`]).
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -11,7 +11,7 @@ use nexus_desktop_ui::art_glass::frost;
 use nexus_desktop_ui::menu::bottom_fade;
 use nexus_desktop_ui::palette::Palette;
 
-use crate::host::NewSessionHost;
+use crate::host::ModelPanelHost;
 use crate::menus::LAUNCH_BODY;
 use crate::missing_agents::MissingRow;
 
@@ -72,25 +72,9 @@ pub struct PanelParts {
 }
 
 /// The panel. Its caller draws it through `motion::presence`, which plays the entrance and the exit.
-pub fn render_model_panel<H: NewSessionHost>(parts: PanelParts, palette: Palette, cx: &mut Context<H>) -> AnyElement {
-    v_flex()
-        .id("launch-model-menu")
-        .debug_selector(|| "launch-model-menu".into())
-        .occlude()
-        .w(px(parts.width))
+pub fn render_model_panel<H: ModelPanelHost>(parts: PanelParts, palette: Palette, cx: &mut Context<H>) -> AnyElement {
+    model_panel_surface(parts.width, parts.frosted, palette, cx)
         .h(px(LAUNCH_BODY))
-        .rounded(px(12.))
-        .bg(palette.menu)
-        // Over the art, the panel is frosted glass, as the other menus.
-        .when(parts.frosted, |menu| {
-            menu.relative()
-                .bg(transparent_black())
-                .child(frost(12., palette.solid().menu.opacity(0.8), None))
-        })
-        .shadow(palette.pop_shadow(palette.pop_ring()))
-        .overflow_hidden()
-        .text_color(palette.foreground)
-        .on_mouse_down_out(dismiss(cx))
         .child(
             h_flex()
                 .w_full()
@@ -140,8 +124,56 @@ pub fn render_model_panel<H: NewSessionHost>(parts: PanelParts, palette: Palette
         .into_any_element()
 }
 
+/// The open profile and the agents that need a new session.
+pub fn render_profile_panel<H: ModelPanelHost>(
+    current: AnyElement,
+    unavailable: impl IntoIterator<Item = AnyElement>,
+    frosted: bool,
+    palette: Palette,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    model_panel_surface(LIST_WIDTH, frosted, palette, cx)
+        .child(
+            v_flex()
+                .id("current-profile-list")
+                .max_h(px(LAUNCH_BODY))
+                .p(px(6.))
+                .overflow_y_scroll()
+                .child(current)
+                .children(unavailable),
+        )
+        .into_any_element()
+}
+
+fn model_panel_surface<H: ModelPanelHost>(
+    width: f32,
+    frosted: bool,
+    palette: Palette,
+    cx: &mut Context<H>,
+) -> Stateful<Div> {
+    v_flex()
+        .id("launch-model-menu")
+        .debug_selector(|| "launch-model-menu".into())
+        .occlude()
+        .w(px(width))
+        .rounded(px(nexus_desktop_ui::tokens::MENU_RADIUS))
+        .bg(palette.menu)
+        // Over the art, the panel is frosted glass, as the other menus.
+        .when(frosted, |menu| {
+            menu.relative().bg(transparent_black()).child(frost(
+                nexus_desktop_ui::tokens::MENU_RADIUS,
+                palette.solid().menu.opacity(0.8),
+                None,
+            ))
+        })
+        .shadow(palette.pop_shadow(palette.pop_ring()))
+        .overflow_hidden()
+        .text_color(palette.foreground)
+        .on_mouse_down_out(dismiss(cx))
+}
+
 /// The panel while the agents and models are read, or why they can't be: one line, `width` wide.
-pub fn render_model_status<H: NewSessionHost>(
+pub fn render_model_status<H: ModelPanelHost>(
     width: f32,
     line: SharedString,
     palette: Palette,
@@ -160,7 +192,7 @@ pub fn render_model_status<H: NewSessionHost>(
         .into_any_element()
 }
 
-fn dismiss<H: NewSessionHost>(cx: &mut Context<H>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+fn dismiss<H: ModelPanelHost>(cx: &mut Context<H>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(|this: &mut H, _: &MouseDownEvent, window, cx| this.dismiss_model_panel(window, cx))
 }
 

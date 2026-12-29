@@ -21,6 +21,9 @@ use super::Workspace;
 use crate::pages::ui;
 use crate::palette::Palette;
 
+/// The widest a notice gets, where the composer gives it the room.
+const NOTICE_WIDTH: f32 = 560.;
+
 /// What a notice's action does, run by this window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeDo {
@@ -45,11 +48,22 @@ pub enum NoticeDo {
         session: String,
         dismiss: FocusHandle,
     },
+    /// Open: the page a theme from another device brings (`theme_layout.rs`). Its Dismiss is Not now.
+    ThemePage(nexus_desktop_ui::theme_layout::ThemePage),
 }
 
 impl NoticeDo {
     fn is_delete(&self) -> bool {
         matches!(self, Self::ForceDelete { .. } | Self::ConfirmDelete { .. })
+    }
+}
+
+/// The notice's Dismiss: Not now for a theme's page, which keeps that page closed.
+fn dismiss_label(theme_page: bool) -> SharedString {
+    if theme_page {
+        crate::i18n::tr("Not now")
+    } else {
+        "Dismiss".into()
     }
 }
 
@@ -168,7 +182,7 @@ impl NoticeHost {
     }
 
     /// The Gateway notice, at the foot of the window: its title and message, Open and Dismiss.
-    fn client_card(&self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn client_card(&self, width: f32, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         use crate::services::client_notices::Severity;
         let shown = self.client_on_screen()?.clone();
         let id = shown.id.clone();
@@ -176,7 +190,7 @@ impl NoticeHost {
         let card = h_flex()
             .id("wb-client-notice")
             .occlude()
-            .max_w(px(560.))
+            .max_w(px(width))
             .gap(px(12.))
             .py(px(8.))
             .px(px(12.))
@@ -253,7 +267,7 @@ impl NoticeHost {
     }
 
     /// The server notice, at the foot of the window: its text, Download and Dismiss.
-    fn server_card(&self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn server_card(&self, width: f32, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.server_on_screen()?.clone();
         let url = shown.url.clone();
         let download = if shown.required {
@@ -264,7 +278,7 @@ impl NoticeHost {
         let card = h_flex()
             .id("wb-server-notice")
             .occlude()
-            .max_w(px(560.))
+            .max_w(px(width))
             .gap(px(12.))
             .py(px(8.))
             .px(px(12.))
@@ -374,7 +388,7 @@ impl NoticeHost {
     }
 
     /// The notice over the foot of the window, centred, with its action and Dismiss.
-    fn card(&mut self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn card(&mut self, width: f32, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let active = self.list.current().is_some();
         let opacity = self.motion.sample(active, cx);
         if let Some(notice) = self.list.current() {
@@ -386,13 +400,18 @@ impl NoticeHost {
         }
         let notice = self.closing.as_ref()?;
         let id = notice.id;
+        let theme_page = match &notice.action {
+            Some((_, NoticeDo::ThemePage(page))) => Some(page.clone()),
+            _ => None,
+        };
         let card = h_flex()
             .id("wb-notice")
+            .debug_selector(|| "notice-card".into())
             .opacity(opacity)
             .relative()
             .top(px(6. * (1. - opacity)))
             .occlude()
-            .max_w(px(560.))
+            .max_w(px(width))
             .gap(px(12.))
             .py(px(8.))
             .px(px(12.))
@@ -428,7 +447,7 @@ impl NoticeHost {
                 })
             }))
             .child(
-                ui::button("wb-notice-dismiss", "Dismiss", palette)
+                ui::button("wb-notice-dismiss", dismiss_label(theme_page.is_some()), palette)
                     .when_some(
                         notice.action.as_ref().and_then(|(_, action)| match action {
                             NoticeDo::ConfirmDelete { dismiss, .. } => Some(dismiss),
@@ -443,7 +462,11 @@ impl NoticeHost {
                         },
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss(Some(id), cx);
+                        if this.dismiss(Some(id), cx)
+                            && let Some(page) = &theme_page
+                        {
+                            super::theme_layout::not_now(page);
+                        }
                     })),
             );
         Some(
@@ -464,12 +487,16 @@ impl NoticeHost {
 }
 
 impl Render for NoticeHost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A narrowed composer narrows the notice over it.
+        let width = crate::chat_width::of(window.window_handle().window_id())
+            .composer
+            .min(NOTICE_WIDTH);
         // The workspace sets the window's colours before its children draw (`pages::Theme`).
         let palette = crate::pages::palette(cx);
-        self.card(palette, cx)
-            .or_else(|| self.client_card(palette, cx))
-            .or_else(|| self.server_card(palette, cx))
+        self.card(width, palette, cx)
+            .or_else(|| self.client_card(width, palette, cx))
+            .or_else(|| self.server_card(width, palette, cx))
             .unwrap_or_else(|| div().into_any_element())
     }
 }
@@ -492,6 +519,10 @@ pub(super) struct Prompts {
     pub(super) crash_task: Option<Task<()>>,
     /// The first start's question about usage data, its own view (`usage_prompt.rs`).
     pub(super) usage_prompt: Entity<super::usage_prompt::UsagePrompt>,
+    /// "Enable Remote control on this computer?", asked by the app itself (`remote_control_prompt.rs`).
+    pub(super) remote_control_prompt: Entity<super::remote_control_prompt::RemoteControlPrompt>,
+    /// "Allow this device to control this computer?", asked by the app itself (`control_ask_prompt.rs`).
+    pub(super) control_ask_prompt: Entity<super::control_ask_prompt::ControlAskPrompt>,
     /// The prompt for a client that asks for outside access, its own view (`outside_prompt.rs`).
     pub(super) outside_prompt: Entity<super::outside_prompt::OutsidePrompt>,
     /// Send Feedback… (`feedback_dialog.rs`).
@@ -499,6 +530,7 @@ pub(super) struct Prompts {
 }
 
 impl Prompts {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         update_toast: super::update_toast::UpdateToast,
         revoked_notice: super::revoked_notice::RevokedNotice,
@@ -507,6 +539,8 @@ impl Prompts {
         usage_prompt: Entity<super::usage_prompt::UsagePrompt>,
         outside_prompt: Entity<super::outside_prompt::OutsidePrompt>,
         restart_prompt: Entity<super::restart_prompt::RestartPrompt>,
+        remote_control_prompt: Entity<super::remote_control_prompt::RemoteControlPrompt>,
+        control_ask_prompt: Entity<super::control_ask_prompt::ControlAskPrompt>,
     ) -> Self {
         Self {
             update_toast,
@@ -518,6 +552,8 @@ impl Prompts {
             crash_task: None,
             usage_prompt,
             outside_prompt,
+            remote_control_prompt,
+            control_ask_prompt,
             feedback: Default::default(),
         }
     }
@@ -571,6 +607,7 @@ impl Workspace {
                 });
             }
             Some(NoticeDo::ConfirmDelete { session, .. }) => self.delete_session_on_runner(session, true, window, cx),
+            Some(NoticeDo::ThemePage(page)) => super::theme_layout::open_offered(self, &page, window, cx),
             None => {}
         }
         cx.notify();
@@ -680,7 +717,10 @@ mod tests {
             workspace.run_notice_action(notice.id, window, cx);
             assert_eq!(
                 *requests.lock().unwrap(),
-                vec![("wb_app_action_undo", serde_json::json!({ "token": "u_1" }))]
+                vec![(
+                    "wb_app_action_undo",
+                    serde_json::json!({ "threadId": "lead", "token": "u_1" })
+                )]
             );
         });
     }
@@ -696,9 +736,9 @@ mod tests {
                 Some(("Undo".into(), NoticeDo::Restore(vec!["first".into()]))),
                 cx,
             );
-            assert!(notices.card(palette, cx).is_some());
+            assert!(notices.card(NOTICE_WIDTH, palette, cx).is_some());
             assert!(notices.dismiss(Some(first), cx));
-            let closing = notices.card(palette, cx);
+            let closing = notices.card(NOTICE_WIDTH, palette, cx);
             if cx.reduce_motion() {
                 assert!(closing.is_none());
                 assert!(notices.closing.is_none());
@@ -711,7 +751,7 @@ mod tests {
                 Some(("Undo".into(), NoticeDo::Restore(vec!["second".into()]))),
                 cx,
             );
-            assert!(notices.card(palette, cx).is_some());
+            assert!(notices.card(NOTICE_WIDTH, palette, cx).is_some());
             assert_eq!(notices.closing.as_ref().unwrap().id, second);
             assert!(!notices.dismiss(Some(first), cx));
             assert_eq!(notices.take_action(first, cx), None);
@@ -721,6 +761,33 @@ mod tests {
             );
             assert_eq!(notices.take_action(second, cx), None);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_notice_is_no_wider_than_the_composer(cx: &mut TestAppContext) {
+        let (workspace, cx) = workspace(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let text = format!("Deleted “{}”", "Fix the login redirect on the settings page ".repeat(4));
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_notice(text, None, Duration::from_secs(8), cx);
+        });
+        for (window, widest) in [(1400., NOTICE_WIDTH), (820., NOTICE_WIDTH)] {
+            cx.simulate_resize(size(px(window), px(700.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let composer = workspace.read_with(cx, |workspace, _| workspace.chat_widths().composer);
+            let card = cx.debug_bounds("notice-card").expect("the notice");
+            assert!(
+                card.size.width <= px(composer.min(widest)),
+                "{window}: {:?} over {composer}",
+                card.size.width
+            );
+        }
+        let composer = workspace.read_with(cx, |workspace, _| workspace.chat_widths().composer);
+        assert!(
+            composer < NOTICE_WIDTH,
+            "the last window narrows the composer: {composer}"
+        );
     }
 
     #[gpui_kit::test]
@@ -765,7 +832,10 @@ mod tests {
         let notices = workspace.read_with(cx, |workspace, _| workspace.notices.clone());
         notices.update(cx, |notices, cx| {
             let palette = Palette::for_choice(crate::palette::ThemeChoice::Dark, WindowAppearance::Dark);
-            assert!(notices.server_card(palette, cx).is_none(), "no notice is posted");
+            assert!(
+                notices.server_card(NOTICE_WIDTH, palette, cx).is_none(),
+                "no notice is posted"
+            );
             let posted = Shown {
                 text: "This version of Nexus (0.11.3) must be updated to 0.11.4 or later.".into(),
                 url: "https://nexus.inc/download".into(),
@@ -773,7 +843,7 @@ mod tests {
             };
             notices.set_server(Some(posted.clone()), cx);
             assert_eq!(notices.server_on_screen(), Some(&posted));
-            assert!(notices.server_card(palette, cx).is_some());
+            assert!(notices.server_card(NOTICE_WIDTH, palette, cx).is_some());
             // Dismiss hides it until it changes.
             notices.dismiss_server(cx);
             assert_eq!(notices.server_on_screen(), None);
@@ -789,7 +859,7 @@ mod tests {
             // The window's own notice goes first.
             notices.show("Archived “Fix the build”", None, cx);
             assert_eq!(notices.server_on_screen(), None);
-            assert!(notices.card(palette, cx).is_some());
+            assert!(notices.card(NOTICE_WIDTH, palette, cx).is_some());
             // A withdrawn or broken file clears it.
             notices.set_server(None, cx);
             assert!(notices.server.is_none());
@@ -811,7 +881,10 @@ mod tests {
                 url: Some("https://nexus.inc/download".into()),
                 dismissed,
             };
-            assert!(notices.client_card(palette, cx).is_none(), "no notice is sent");
+            assert!(
+                notices.client_card(NOTICE_WIDTH, palette, cx).is_none(),
+                "no notice is sent"
+            );
             notices.set_client(
                 vec![
                     notice("ntc_a", Severity::Info, false),
@@ -823,7 +896,7 @@ mod tests {
                 notices.client_on_screen().map(|notice| notice.id.as_str()),
                 Some("ntc_b")
             );
-            assert!(notices.client_card(palette, cx).is_some());
+            assert!(notices.client_card(NOTICE_WIDTH, palette, cx).is_some());
             // The bucket notice gives way to it.
             notices.set_server(
                 Some(nexus_desktop_updates::notice::Shown {
@@ -833,8 +906,8 @@ mod tests {
                 }),
                 cx,
             );
-            assert!(notices.card(palette, cx).is_none());
-            assert!(notices.client_card(palette, cx).is_some());
+            assert!(notices.card(NOTICE_WIDTH, palette, cx).is_none());
+            assert!(notices.client_card(NOTICE_WIDTH, palette, cx).is_some());
             // The window's own notice goes first.
             notices.show("Archived “Fix the build”", None, cx);
             assert!(notices.client_on_screen().is_none());
@@ -849,7 +922,7 @@ mod tests {
             );
             notices.dismiss_client("ntc_a", cx);
             assert!(notices.client_on_screen().is_none());
-            assert!(notices.client_card(palette, cx).is_none());
+            assert!(notices.client_card(NOTICE_WIDTH, palette, cx).is_none());
         });
     }
 

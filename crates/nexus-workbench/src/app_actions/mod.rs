@@ -18,10 +18,13 @@
 //!
 //! Agents read and change only the settings on an allowlist ([`settings`]), in a window too.
 
+pub mod acp_setup;
 mod confirm;
 mod outside;
 mod owned;
+pub mod schedules;
 pub mod settings;
+pub mod setup_rights;
 mod store;
 mod undo;
 pub mod window;
@@ -32,11 +35,12 @@ use crate::Workbench;
 use crate::event::Project;
 use crate::linked::{OrchCode, OrchError};
 use crate::store::ThreadRecord;
+pub(crate) use confirm::NOT_WAITING;
 pub(crate) use confirm::Requests;
 pub use confirm::{ActionRequest, MAX_WAITING, mcp};
 pub use owned::Owned;
 pub(crate) use undo::Undos;
-pub use undo::{Notice, UNDO, done_text};
+pub use undo::{KEEP, Notice, UNDO, UndoGrant, done_text};
 pub use window::{WindowCall, WindowCommand, WindowRun};
 
 /// The most sessions or projects one call may change.
@@ -78,6 +82,8 @@ pub enum Runs {
     Undo,
     /// A disabled settings proposal or its status, scoped to a direct Desktop run.
     Mcp(mcp::Action),
+    /// Local custom ACP help, proposals, review status and revocation.
+    AcpSetup(acp_setup::Action),
 }
 
 /// One entry in the catalog.
@@ -136,8 +142,12 @@ impl Ui {
 impl Action {
     /// What `find_app_action` lists for this action.
     pub fn describe(&self) -> Value {
-        json!({"id": self.id, "summary": self.summary, "tier": self.tier.label(), "args": (self.args)()})
+        describe_action(self.id, self.summary, self.tier, (self.args)())
     }
+}
+
+pub(crate) fn describe_action(id: &str, summary: &str, tier: Tier, args: Value) -> Value {
+    json!({"id": id, "summary": summary, "tier": tier.label(), "args": args})
 }
 
 /// A call to an action: its id and arguments. An undo is a list of these.
@@ -161,10 +171,56 @@ pub trait Targets {
     fn sessions(&self) -> Result<Vec<ThreadRecord>, OrchError>;
     fn project(&self, id: &str) -> Result<Project, OrchError>;
     fn projects(&self) -> Result<Vec<Project>, OrchError>;
+    /// The undo executor's grant, when it runs this call for a step it kept ([`undo`]): only such a step may put back
+    /// what an earlier change took away. A caller's own arguments never can, and no code outside the undo executor can
+    /// make a grant ([`UndoGrant`]).
+    fn undo_grant(&self) -> Option<&UndoGrant> {
+        None
+    }
 }
 
 /// Every action, in the order `find_app_action` lists them.
 pub const CATALOG: &[Action] = &[
+    Action {
+        id: acp_setup::LIST_PROFILES,
+        summary: "List approved custom ACP profiles and show which can launch.",
+        args: store::no_args,
+        tier: Tier::Read,
+        runs: Runs::Store(acp_setup::list_profiles),
+        ui: None,
+    },
+    Action {
+        id: acp_setup::HELP,
+        summary: "Help set up a custom ACP agent in Desktop. Show setup steps or explain why setup is unavailable.",
+        args: store::no_args,
+        tier: Tier::Read,
+        runs: Runs::AcpSetup(acp_setup::Action::Help),
+        ui: None,
+    },
+    Action {
+        id: acp_setup::PROPOSE,
+        summary: "Add a custom ACP agent profile. Propose a draft for human review in Desktop.",
+        args: acp_setup::Action::proposal_args,
+        tier: Tier::Confirm,
+        runs: Runs::AcpSetup(acp_setup::Action::Propose),
+        ui: None,
+    },
+    Action {
+        id: acp_setup::STATUS,
+        summary: "Check the review status of this run's latest custom ACP agent proposal.",
+        args: store::no_args,
+        tier: Tier::Read,
+        runs: Runs::AcpSetup(acp_setup::Action::Status),
+        ui: None,
+    },
+    Action {
+        id: acp_setup::REVOKE_PROFILE,
+        summary: "Revoke a custom ACP agent profile. The person confirms in Desktop.",
+        args: acp_setup::Revocation::args,
+        tier: Tier::Confirm,
+        runs: Runs::AcpSetup(acp_setup::Action::Revoke),
+        ui: None,
+    },
     Action {
         id: mcp::ADD,
         summary: "Add a personal MCP server. Propose a disabled save for Desktop review.",
@@ -198,6 +254,14 @@ pub const CATALOG: &[Action] = &[
         ui: None,
     },
     Action {
+        id: "schedule.list",
+        summary: "List scheduled sessions, the person's and agents': project, when, on or off, next run, who added it.",
+        args: schedules::list_args,
+        tier: Tier::Read,
+        runs: Runs::Store(schedules::list),
+        ui: None,
+    },
+    Action {
         id: "window.read",
         summary: "Read what the person's Nexus window shows: the open session or page, the side pane, the sidebar.",
         args: window::read_args,
@@ -223,7 +287,7 @@ pub const CATALOG: &[Action] = &[
     },
     Action {
         id: "session.restore",
-        summary: "Bring archived sessions back.",
+        summary: "Bring archived or settled sessions back. Do it before messaging one: they take no messages.",
         args: store::session_ids_args,
         tier: Tier::Reversible,
         runs: Runs::Store(store::session_restore),
@@ -291,6 +355,22 @@ pub const CATALOG: &[Action] = &[
         ui: None,
     },
     Action {
+        id: "project.link_folder",
+        summary: "Put a project folder on this computer in a Gateway project, as Import's Link does.",
+        args: window::project_link_folder_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(window::project_link_folder),
+        ui: None,
+    },
+    Action {
+        id: "project.unlink_folder",
+        summary: "Take a project folder on this computer out of the Gateway project it is in.",
+        args: window::project_unlink_folder_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(window::project_unlink_folder),
+        ui: None,
+    },
+    Action {
         id: "project.fold",
         summary: "Fold projects in the sidebar of the person's Nexus window, or unfold them.",
         args: window::project_fold_args,
@@ -315,6 +395,46 @@ pub const CATALOG: &[Action] = &[
         ui: None,
     },
     Action {
+        id: "schedule.open",
+        summary: "Open Settings › Schedules at a schedule, where the person turns it on, edits or deletes it.",
+        args: schedules::id_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(schedules::open),
+        ui: None,
+    },
+    Action {
+        id: "schedule.pause",
+        summary: "Turn scheduled sessions off. Only the person turns one on again, in Settings › Schedules.",
+        args: schedules::ids_args,
+        tier: Tier::Reversible,
+        runs: Runs::Store(schedules::pause),
+        ui: None,
+    },
+    Action {
+        id: "schedule.delete",
+        summary: "Delete a schedule an agent added. Its undo brings it back turned off.",
+        args: schedules::id_args,
+        tier: Tier::Reversible,
+        runs: Runs::Store(schedules::delete),
+        ui: None,
+    },
+    Action {
+        id: "schedule.delete_person",
+        summary: "Delete a schedule the person added. The person confirms first; undo brings it back turned off.",
+        args: schedules::id_args,
+        tier: Tier::Confirm,
+        runs: Runs::Store(schedules::delete_person),
+        ui: None,
+    },
+    Action {
+        id: "schedule.restore",
+        summary: "Undo only: bring back a deleted schedule, turned off, by the undo_token schedule.delete gave.",
+        args: schedules::restore_args,
+        tier: Tier::Reversible,
+        runs: Runs::Store(schedules::restore),
+        ui: None,
+    },
+    Action {
         id: "side_pane.toggle",
         summary: "Show, hide or toggle the side pane (workbench) in the person's Nexus window.",
         args: window::side_pane_args,
@@ -328,11 +448,47 @@ pub const CATALOG: &[Action] = &[
         ),
     },
     Action {
+        id: "layout.theme",
+        summary: "Arrange the person's Nexus window as Nexus does (default), or as their theme says (on).",
+        args: window::theme_layout_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(window::theme_layout),
+        ui: Ui::row(
+            "Reset layout to default",
+            "theme layout default reset arrangement",
+            "Workbench",
+        ),
+    },
+    Action {
         id: "setting.set",
         summary: "Change a Nexus setting from setting.get, as its Settings control does.",
         args: settings::set_args,
         tier: Tier::Reversible,
         runs: Runs::Window(settings::set),
+        ui: None,
+    },
+    Action {
+        id: "interface.read",
+        summary: "Read the theme and layout the person's Nexus window wears, and whether a proposal waits.",
+        args: window::read_args,
+        tier: Tier::Read,
+        runs: Runs::Window(window::interface_read),
+        ui: None,
+    },
+    Action {
+        id: "interface.propose",
+        summary: "Preview a window theme or layout; the person keeps or discards it. Can't publish or install themes.",
+        args: window::interface_propose_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(window::interface_propose),
+        ui: None,
+    },
+    Action {
+        id: "interface.undo",
+        summary: "Undo only: app.undo runs it to take back an interface.propose change. Never call it directly.",
+        args: window::interface_undo_args,
+        tier: Tier::Reversible,
+        runs: Runs::Window(window::interface_undo),
         ui: None,
     },
     Action {
@@ -392,47 +548,63 @@ pub fn bare() -> impl Iterator<Item = (&'static Action, Ui)> {
 /// a match in the id ranks higher.
 /// No query, or one with no words, lists every action.
 pub fn find(query: Option<&str>) -> Vec<&'static Action> {
-    let words: Vec<String> = query
-        .unwrap_or_default()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if words.is_empty() {
-        return CATALOG.iter().collect();
-    }
+    let query = ActionQuery::new(query);
     let mut scored: Vec<(usize, &Action)> = CATALOG
         .iter()
-        .filter_map(|action| {
-            // A word in the id counts twice: it names what the action is about.
-            let summary = action.summary.to_lowercase();
-            let score: usize = words
-                .iter()
-                .map(|word| {
-                    if action.id.contains(word.as_str()) {
-                        2
-                    } else {
-                        usize::from(summary.contains(word.as_str()))
-                    }
-                })
-                .sum();
-            (score > 0).then_some((score, action))
-        })
+        .filter_map(|action| query.score(action.id, action.summary).map(|score| (score, action)))
         .collect();
     // Stable: equal scores keep the catalog's order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, action)| action).collect()
 }
 
-/// Discover actions available from Outside access.
-pub fn find_outside(query: Option<&str>) -> Vec<&'static Action> {
-    find_available(query, false)
+pub(crate) struct ActionQuery(Vec<String>);
+
+impl ActionQuery {
+    pub(crate) fn new(query: Option<&str>) -> Self {
+        Self(
+            query
+                .unwrap_or_default()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn score(&self, id: &str, summary: &str) -> Option<usize> {
+        if self.0.is_empty() {
+            return Some(0);
+        }
+        let summary = summary.to_lowercase();
+        let score = self
+            .0
+            .iter()
+            .map(|word| {
+                if id.contains(word.as_str()) {
+                    2
+                } else {
+                    usize::from(summary.contains(word.as_str()))
+                }
+            })
+            .sum::<usize>();
+        (score > 0).then_some(score)
+    }
 }
 
-pub(crate) fn find_available(query: Option<&str>, mcp_setup: bool) -> Vec<&'static Action> {
+pub(crate) fn query_arg(args: &Map<String, Value>) -> Result<Option<&str>, OrchError> {
+    match args.get("query") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(query)) => Ok(Some(query.as_str())),
+        Some(_) => Err(OrchError::new(OrchCode::BadInput, "query is text.")),
+    }
+}
+
+/// Discover actions available from Outside access.
+pub fn find_outside(query: Option<&str>) -> Vec<&'static Action> {
     find(query)
         .into_iter()
-        .filter(|action| mcp_setup || !matches!(action.runs, Runs::Mcp(_)))
+        .filter(|action| !matches!(action.runs, Runs::Mcp(_) | Runs::AcpSetup(_)))
         .collect()
 }
 
@@ -455,7 +627,7 @@ pub fn run_store(
             OrchCode::BadInput,
             format!("{} runs in a window, through do_app_action.", action.id),
         )),
-        Runs::Mcp(_) | Runs::Undo => Err(OrchError::new(
+        Runs::Mcp(_) | Runs::AcpSetup(_) | Runs::Undo => Err(OrchError::new(
             OrchCode::BadInput,
             format!("{} runs only through do_app_action.", action.id),
         )),

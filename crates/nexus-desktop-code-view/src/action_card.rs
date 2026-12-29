@@ -1,8 +1,12 @@
 //! Answers for confirmation and linked-session cards in the dock.
 
 use gpui_kit::*;
+use nexus_desktop_ui::aimed::{Aimed, aimed};
 use std::cell::Cell;
 use std::rc::Rc;
+
+/// The line a card shows after a click that went down before the person can have aimed at it.
+pub const MISSED: &str = "That click came before the card was on screen. Click again.";
 
 /// The session and request shown together on a confirmation card.
 #[derive(Clone, PartialEq, Eq)]
@@ -27,6 +31,12 @@ pub struct ActionCard {
     state: Rc<Cell<AnswerState>>,
     rendered: Cell<bool>,
     pending: Option<Rc<ActionTarget>>,
+    /// A single click went down before the card was armed and is held until its release.
+    early: Rc<Cell<bool>>,
+    /// That click was dropped: the card says to click again.
+    missed: Rc<Cell<bool>>,
+    /// The card shows its long text (a schedule's prompt). A new request folds it again.
+    pub details: bool,
 }
 
 impl ActionCard {
@@ -37,6 +47,9 @@ impl ActionCard {
             state: Rc::new(Cell::new(AnswerState::Hidden)),
             rendered: Cell::new(false),
             pending: None,
+            early: Rc::default(),
+            missed: Rc::default(),
+            details: false,
         }
     }
 
@@ -45,6 +58,8 @@ impl ActionCard {
             self.target = target.map(Rc::new);
             self.pending = None;
             self.state = Rc::new(Cell::new(AnswerState::Hidden));
+            self.missed.set(false);
+            self.details = false;
         }
     }
 
@@ -63,12 +78,18 @@ impl ActionCard {
     }
 
     pub fn finish(&mut self, presenting: bool, window: &mut Window, cx: &mut App) -> bool {
+        self.finish_with_focus(presenting, true, window, cx)
+    }
+
+    pub fn finish_with_focus(&mut self, presenting: bool, focus: bool, window: &mut Window, cx: &mut App) -> bool {
         if !self.rendered.take() {
             self.hide();
             return false;
         }
         if self.state.get() == AnswerState::Hidden {
-            self.focus.focus(window, cx);
+            if focus {
+                self.focus.focus(window, cx);
+            }
             self.state.set(AnswerState::AwaitingFrame);
             if !presenting {
                 // A draw inside key dispatch does not present. Request a native draw to arm this card.
@@ -81,7 +102,8 @@ impl ActionCard {
         true
     }
 
-    /// GPUI matches down and up on the same button. Keep the readiness at mouse-down as well.
+    /// GPUI matches down and up on the same button. Keep the readiness at mouse-down as well. A single click that went
+    /// down before the card was armed answers nothing, and the card says to click again (`missed`).
     pub fn bind(
         &self,
         button: Stateful<Div>,
@@ -89,9 +111,13 @@ impl ActionCard {
     ) -> Stateful<Div> {
         let pressed = self.state.clone();
         let released = pressed.clone();
+        let (early, missed) = (self.early.clone(), self.missed.clone());
+        let early_down = early.clone();
         button
             .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                if matches!(pressed.get(), AnswerState::Ready | AnswerState::Pressed) {
+                let armed = matches!(pressed.get(), AnswerState::Ready | AnswerState::Pressed);
+                early_down.set(!armed && event.click_count == 1);
+                if armed {
                     pressed.set(if event.click_count == 1 {
                         AnswerState::Pressed
                     } else {
@@ -102,6 +128,10 @@ impl ActionCard {
             .on_click(move |event, window, cx| {
                 if let ClickEvent::Mouse(click) = event {
                     if released.get() != AnswerState::Pressed {
+                        if early.take() && click.up.click_count == 1 {
+                            missed.set(true);
+                            window.refresh();
+                        }
                         return;
                     }
                     released.set(AnswerState::Ready);
@@ -113,12 +143,36 @@ impl ActionCard {
             })
     }
 
+    /// [`Self::bind`] for a button that lets the agent go on: a press right after the card came up answers nothing
+    /// either (`aimed`), and the card says to click again.
+    pub fn bind_aimed(
+        &self,
+        name: &str,
+        button: Stateful<Div>,
+        answer: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Aimed {
+        let request = self
+            .target
+            .as_ref()
+            .map_or_else(String::new, |target| format!("{}-{}", target.session, target.request));
+        let missed = self.missed.clone();
+        aimed(name, &request, self.bind(button, answer)).on_early(move |window, _| {
+            missed.set(true);
+            window.refresh();
+        })
+    }
+
     pub fn shows(&self, target: &Rc<ActionTarget>) -> bool {
         self.target.as_ref().is_some_and(|current| Rc::ptr_eq(current, target))
     }
 
     pub fn sending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// A click went down before the card was on screen and answered nothing.
+    pub fn missed(&self) -> bool {
+        self.missed.get()
     }
 
     pub fn send(&mut self, target: &Rc<ActionTarget>) -> bool {
@@ -130,6 +184,7 @@ impl ActionCard {
         }
         self.pending = Some(target.clone());
         self.state.set(AnswerState::Ready);
+        self.missed.set(false);
         true
     }
 

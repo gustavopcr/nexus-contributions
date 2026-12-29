@@ -14,7 +14,6 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -22,8 +21,10 @@ use nexus_workbench::inline_media::{self, MediaKind};
 
 use super::artifact_switcher::SessionArtifact;
 use super::{Workspace, bar_button};
+pub(super) use crate::attachments::download;
 use crate::code_media::{self, Media};
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 use crate::web::WebView;
 
 /// One image or video in the Artifacts tab: the path the answer wrote, what reading it gave, and the player once a
@@ -129,16 +130,19 @@ impl ArtifactMedia {
     ) -> Option<AnyElement> {
         let (at, of, back, forward) = self.steps().filter(|(_, of, _, _)| *of > 1)?;
         let arrow = |id: &'static str, icon: Lucide, to: Option<String>, forward: bool| {
-            let tip: SharedString = match &to {
-                Some(path) => code_media::file_name(path).into(),
-                None if forward => "This is the last screenshot or video".into(),
-                None => "This is the first screenshot or video".into(),
+            // The arrows say what they do. At an end, the tooltip says why the arrow is dim.
+            let why = if forward {
+                "This is the last screenshot or video"
+            } else {
+                "This is the first screenshot or video"
             };
             let workspace = workspace.clone();
             bar_button(id, icon, palette)
                 .debug_selector(move || id.into())
-                .when(to.is_none(), |button| button.opacity(0.4).cursor_default())
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .aria_label(if forward { "Next" } else { "Previous" })
+                .when(to.is_none(), |button| {
+                    button.opacity(0.4).cursor_default().tip_disabled(why)
+                })
                 .on_click(move |_, window, cx| {
                     if let Some(workspace) = workspace.upgrade() {
                         workspace.update(cx, |this, cx| this.step_artifact_media(forward, window, cx));
@@ -272,36 +276,6 @@ pub(super) fn media_neighbor(paths: &[String], shown: &str, forward: bool) -> Op
         at.checked_sub(1)?
     };
     paths.get(to).cloned()
-}
-
-/// Ask where to save `name`, in Downloads under its own name, then write the image's `bytes` or copy the file `from`
-/// there off the UI thread.
-pub(super) fn download(name: String, bytes: Option<Arc<Vec<u8>>>, from: Option<PathBuf>, cx: &mut App) {
-    let picked = cx.prompt_for_new_path(&crate::attachments::downloads_dir(), Some(&name));
-    cx.spawn(async move |cx| {
-        let path = match picked.await {
-            Ok(Ok(Some(path))) => path,
-            Ok(Ok(None)) | Err(_) => return,
-            Ok(Err(error)) => {
-                log::warn!("download dialog: {error}");
-                return;
-            }
-        };
-        let written = cx
-            .background_spawn(async move {
-                match (bytes, from) {
-                    (Some(bytes), _) => std::fs::write(&path, bytes.as_slice()),
-                    (None, Some(from)) => std::fs::copy(from, &path).map(|_| ()),
-                    (None, None) => Ok(()),
-                }
-                .map_err(|error| (path, error))
-            })
-            .await;
-        if let Err((path, error)) = written {
-            log::warn!("download {}: {error}", path.display());
-        }
-    })
-    .detach();
 }
 
 #[cfg(test)]

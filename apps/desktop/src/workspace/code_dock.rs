@@ -13,8 +13,10 @@
 //! - Otherwise the composer, with the messages queued behind the running turn above it (`queued-chips.tsx`), and the
 //!   session's model, effort and permission mode as chips in its toolbar (`effort-menu.tsx`).
 
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -25,6 +27,7 @@ use serde_json::{Map, Value};
 
 use super::code_view::CodeView;
 use super::queue_drag::{QueuedDrag, grip};
+use super::queued_edit::WaitingPlace;
 use super::{View, Workspace, transcript};
 #[cfg(test)]
 use crate::agents::modes::{MODES, mode_words};
@@ -34,29 +37,55 @@ use crate::motion;
 use crate::palette::Palette;
 pub(super) use crate::ui::buttons::small_icon_button as icon_button;
 pub(super) use crate::ui::menu::menu_layer;
+use crate::ui::tooltip::Tip as _;
 
 pub(super) use crate::agents::agent_name;
+
+pub(super) fn code_model_chip_label(
+    session: &CodeSession,
+    picked: Option<&str>,
+    waiting: bool,
+    ran: Option<&str>,
+    catalog: &[nexus_workbench::agent_models::Model],
+) -> String {
+    let agent_label = || super::session_peek::session_agent_label(session, nexus_workbench::driver::label).to_owned();
+    // A custom agent chooses its own model: the chip names the agent.
+    if session.agent == SessionAgent::Acp {
+        return agent_label();
+    }
+    chip_model_label(catalog, picked, waiting, ran).unwrap_or_else(agent_label)
+}
 pub(super) use crate::models::agent_questions::{
-    PLAN_TOOL, QUESTION_TOOL, Question, next_step, plan_of, question_answers, question_receipt, question_values,
-    questions_of,
+    PLAN_TOOL, QUESTION_TOOL, Question, plan_of, question_answers, question_receipt, questions_of,
 };
 pub(super) use crate::models::permission_rules::describe_all;
-pub(super) use crate::ui::card_buttons::{answer_button, card, card_head, reason_field, text_button};
+pub(super) use crate::ui::card_buttons::{answer_button, card, card_head, text_button};
 #[cfg(test)]
 use crate::ui::dock_pieces::QUEUE_LINE;
-use crate::ui::dock_pieces::{QUEUE_OPEN_EXTRA, QUEUED_CHIP_LINE, queue_actions, queue_opens};
-pub(super) use crate::ui::dock_pieces::{action_button, queue_line, queued_chip, queued_header};
+use crate::ui::dock_pieces::{QUEUE_OPEN_EXTRA, held_header, queue_actions, queue_opens};
+pub(super) use crate::ui::dock_pieces::{action_button, queue_line};
 
 pub(super) use crate::models::effort::{self, EFFORTS};
-pub(super) use nexus_desktop_code_view::dock::{Dock, Menu, QUESTIONS, QueueRow, plan_title};
+pub(super) use nexus_desktop_code_view::dock::{Dock, Menu, QUESTIONS, QueueRow};
 pub(super) use nexus_desktop_code_view::dock_parts::{
-    KEEP_PLANNING, ON_QUEUE_CAP, ON_QUEUE_LINE, PLAN_ANSWERS, SKIPPED, enter_hint, fast_hint, interrupt_title, keycap,
-    mode_note, mode_restart_hint, next_prompt_mode, on_queue_row, on_queue_words, session_model_label, step_mark,
-    todo_bar, todo_row,
+    ON_QUEUE_CAP, ON_QUEUE_LINE, chip_model_label, fast_hint, interrupt_title, last_turn_model, mode_note,
+    mode_restart_hint, next_prompt_mode, on_queue_row, on_queue_words, todo_bar, todo_row,
 };
 #[cfg(test)]
 pub(super) use nexus_desktop_code_view::dock_parts::{mode_chip_names, mode_tip_with_shift_tab, unavailable_mode_hint};
 pub(super) use nexus_desktop_composer::marks::chip;
+use nexus_desktop_composer::marks::{ModelChipLook, model_chip_with_mark};
+use nexus_desktop_transcript::prompts::plan::{OnPlan, PlanAct, PlanCard, plan_card};
+use nexus_desktop_transcript::prompts::question::{
+    OnQuestion, QuestionAct, QuestionCard, QuestionDraft, SKIPPED, question_card,
+};
+use nexus_desktop_transcript::prompts::words::special_tool;
+
+/// A queue row's tooltip while its message waits for the session's machine. The row itself reads as any "On queue"
+/// row: the message waits behind another, which is what the person needs to see.
+fn waits_tooltip(window: &mut Window, cx: &mut App) -> AnyView {
+    gpui_kit::component::tooltip::Tooltip::new(tr(super::cloud_outgoing::NOT_READ_YET)).build(window, cx)
+}
 
 /// The dock for an opened session: its fields, and what the window does when they change.
 pub(super) fn new_dock(window: &mut Window, cx: &mut Context<Workspace>) -> Dock {
@@ -128,18 +157,34 @@ impl Workspace {
         });
     }
 
+    /// A Board or a different session can replace the dock between the request and the focus callback.
+    pub(super) fn defer_dock_focus(target: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let host = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let Some(host) = host.upgrade() else { return };
+            let workspace = host.read(cx);
+            if workspace.org_scope.active_board().is_none()
+                && let View::Code(view) = &workspace.view
+                && (target == view.dock.keys.card || target == view.dock.keys.allow)
+            {
+                window.focus(&target, cx);
+            }
+        });
+    }
+
     /// Clear before unmasking a reused field, so a previous private answer never flashes in another question.
     pub(super) fn prepare_question_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, request, tool, input)) = self.pending_request() else {
             return;
         };
-        if tool != QUESTION_TOOL {
+        if tool.as_deref() != Some(QUESTION_TOOL) {
             return;
         }
+        let visible = self.org_scope.active_board().is_none();
         let Some(dock) = self.dock_mut() else { return };
-        if std::mem::take(&mut dock.refocus) {
+        if visible && std::mem::take(&mut dock.refocus) {
             let card = dock.keys.card.clone();
-            window.defer(cx, move |window, cx| window.focus(&card, cx));
+            Self::defer_dock_focus(card, window, cx);
         }
         if dock.questions_for.as_deref() == Some(&request) {
             return;
@@ -161,7 +206,31 @@ impl Workspace {
         let View::Code(view) = &self.view else {
             return None;
         };
-        self.session_by_id(&view.id)
+        let told = || self.code_state.told.as_ref().filter(|told| told.id == view.id);
+        self.session_by_id(&view.id).or_else(told)
+    }
+
+    /// Keeps what the server tells of the open cloud session while its machine is not read, so its model, effort and
+    /// mode show and change while it sleeps, as for one that was read before it fell asleep. None from a server that
+    /// does not say how the agent works, and until the session's id on its machine is known.
+    pub(super) fn read_told_session(&mut self) {
+        let told = match &self.view {
+            View::Code(view) => self
+                .cloud_machine_of_session(&view.id)
+                .filter(|machine| {
+                    self.machine_thread(machine) == Some(view.id.as_str()) && self.tells_settings(machine)
+                })
+                .and_then(|_| self.cloud_stand_in(&view.id)),
+            _ => None,
+        };
+        self.code_state.told = told;
+    }
+
+    /// Whether the server says how the agent of `machine`'s session works, so it also takes a change of it.
+    pub(super) fn tells_settings(&self, machine: &crate::machines::CloudView) -> bool {
+        let session = machine.info.session_id.as_deref();
+        let row = session.and_then(|session| self.machine_source.session_row(session));
+        row.is_some_and(|row| row.mode.is_some())
     }
 
     /// Marks queued message `seq` as being sent now or taken back. False when a request for it is already on its way.
@@ -195,19 +264,19 @@ impl Workspace {
         }
     }
 
-    /// The request the open session waits on: its thread, its id, its tool and input.
-    fn pending_request(&self) -> Option<(String, String, String, Value)> {
+    /// The open session's request: thread, request ID, special card name if any, and input.
+    fn pending_request(&self) -> Option<(String, String, Option<String>, Value)> {
         let View::Code(view) = &self.view else {
             return None;
         };
         let pending = view.dock.permissions.current(&view.blocks);
         match pending {
-            Some(Block::Approval {
-                request_id,
-                tool,
-                input,
-                ..
-            }) => Some((view.id.clone(), request_id.clone(), tool.clone(), input.clone())),
+            Some(block @ Block::Approval { request_id, input, .. }) => Some((
+                view.id.clone(),
+                request_id.clone(),
+                special_tool(block).map(str::to_owned),
+                input.clone(),
+            )),
             _ => None,
         }
     }
@@ -215,17 +284,21 @@ impl Workspace {
     /// Put the keyboard in the dock's request: a question's own answer, a plan's change, a tool's reason to deny.
     /// With no request waiting, the composer.
     pub(super) fn focus_pending_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tool = self.pending_request().map(|(_, _, tool, _)| tool);
+        if self.org_scope.active_board().is_some() {
+            return;
+        }
+        let pending = self.pending_request();
+        let tool = pending.as_ref().and_then(|(_, _, tool, _)| tool.as_deref());
         let field = match (tool, self.dock_mut()) {
             // The card, not a field: only the step on screen has its field, and the card's keys pick and go on.
-            (Some(tool), Some(dock)) if tool == QUESTION_TOOL => {
+            (Some(QUESTION_TOOL), Some(dock)) => {
                 let card = dock.keys.card.clone();
                 window.focus(&card, cx);
                 return;
             }
-            (Some(tool), Some(dock)) if tool == PLAN_TOOL => Some(dock.change.clone()),
+            (Some(PLAN_TOOL), Some(dock)) => Some(dock.change.clone()),
             // A tool request: its Allow, so Enter answers it; the reason is a second step (Deny with a reason…).
-            (Some(_), Some(dock)) => {
+            (_, Some(dock)) if pending.is_some() => {
                 let allow = dock.keys.allow.clone();
                 window.focus(&allow, cx);
                 return;
@@ -247,27 +320,14 @@ impl Workspace {
         answers: Option<Map<String, Value>>,
         cx: &mut Context<Self>,
     ) {
-        let Some((thread, request, ..)) = self.pending_request() else {
-            return;
-        };
-        if let View::Code(view) = &self.view
-            && view
-                .blocks
-                .iter()
-                .any(|block| super::permission_queue::tool_request(block) == Some(request.as_str()))
-        {
-            self.answer_tool_request_with_message(request, decision, suggestion, message, cx);
+        if self.org_scope.active_board().is_some() {
             return;
         }
-        let Some(runs) = self.runs(&thread) else {
+        let Some((_, request, ..)) = self.pending_request() else {
             return;
         };
-        runs.approve(thread, request, decision, message, suggestion, answers);
         self.composer.edit(cx, |composer, _| composer.note = None);
-        if let Some(dock) = self.dock_mut() {
-            dock.menu = None;
-        }
-        cx.notify();
+        self.send_answer(request, decision, suggestion, message, answers, cx);
     }
 
     /// Deny, with the reason typed, if any; the field empties.
@@ -325,18 +385,8 @@ impl Workspace {
         let Some(dock) = self.dock_mut() else {
             return;
         };
-        let key = question.key().to_string();
-        let picked = dock.picked.entry(key.clone()).or_default();
-        if question.multi {
-            if let Some(at) = picked.iter().position(|picked| *picked == label) {
-                picked.remove(at);
-            } else {
-                picked.push(label);
-            }
-        } else {
-            *picked = vec![label];
-            dock.custom.insert(key, false);
-            // A single choice moves on by itself; a multiple choice waits for Next.
+        // A single choice moves on by itself; a multiple choice waits for Next.
+        if dock.question.pick(&question, label) {
             self.question_next(ix, cx);
         }
         cx.notify();
@@ -347,13 +397,10 @@ impl Workspace {
         let Some((_, _, _, input)) = self.pending_request() else {
             return;
         };
-        let questions = questions_of(&input);
-        if questions.len() < 2 {
-            return;
+        let values = self.question_values(&questions_of(&input), cx);
+        if let Some(to) = QuestionDraft::next(&values, from) {
+            self.question_step(to, cx);
         }
-        let values = self.question_values(&questions, cx);
-        let to = next_step(&values, from);
-        self.question_step(to, cx);
     }
 
     /// Show question `to`, or the review when `to` is the number of questions.
@@ -365,7 +412,7 @@ impl Workspace {
         let Some(dock) = self.dock_mut() else {
             return;
         };
-        dock.step = to.min(count);
+        dock.question.step = to.min(count);
         dock.refocus = true;
         self.dock_request_changed(cx);
         cx.notify();
@@ -373,36 +420,47 @@ impl Workspace {
 
     /// Enter on the question card: the next step once this one has an answer, and from the review it submits.
     fn question_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.org_scope.active_board().is_some() {
+            return;
+        }
         let Some((_, _, _, input)) = self.pending_request() else {
             return;
         };
-        let questions = questions_of(&input);
-        let step = self.question_step_now(questions.len());
-        if questions.len() < 2 || step >= questions.len() {
-            self.submit_answers(window, cx);
-            return;
-        }
-        let values = self.question_values(&questions, cx);
-        if !values[step].is_empty() {
-            self.question_next(step, cx);
+        let values = self.question_values(&questions_of(&input), cx);
+        let Some(dock) = self.dock_mut() else { return };
+        if let Some(act) = dock.question.enter(&values) {
+            self.question_act(act, window, cx);
         }
     }
 
-    /// The step on the card, within `count` questions and their review.
-    fn question_step_now(&self, count: usize) -> usize {
-        match &self.view {
-            View::Code(view) if count > 1 => view.dock.step.min(count),
-            _ => 0,
+    /// What a click or a key on the question card does.
+    fn question_act(&mut self, act: QuestionAct, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            QuestionAct::Pick(ix, label) => self.pick_option(ix, label, cx),
+            QuestionAct::Own(ix) => self.pick_custom(ix, false, cx),
+            QuestionAct::Write(ix) => {
+                let Some(other) = self.dock_mut().and_then(|dock| dock.others.get(ix).cloned()) else {
+                    return;
+                };
+                other.update(cx, |state, cx| state.focus(window, cx));
+            }
+            QuestionAct::Step(ix) => self.question_step(ix, cx),
+            QuestionAct::Next(ix) => self.question_next(ix, cx),
+            QuestionAct::Skip => self.skip_question(window, cx),
+            QuestionAct::Submit => self.submit_answers(window, cx),
         }
     }
 
     /// A plain key while a question shows and no text field has it: a number picks that option (the one after the
     /// options writes your own), Enter goes on, Left and Right move between steps. True when the card took the key.
     pub(super) fn question_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.org_scope.active_board().is_some() {
+            return false;
+        }
         let Some((_, _, tool, input)) = self.pending_request() else {
             return false;
         };
-        if tool != QUESTION_TOOL || self.open_secret_request().is_some() {
+        if tool.as_deref() != Some(QUESTION_TOOL) || self.open_secret_request().is_some() {
             return false;
         }
         let View::Code(view) = &self.view else {
@@ -414,30 +472,15 @@ impl Workspace {
             return false;
         }
         let questions = questions_of(&input);
-        let step = self.question_step_now(questions.len());
-        match key {
-            "enter" => self.question_enter(window, cx),
-            "left" if questions.len() > 1 => self.question_step(step.saturating_sub(1), cx),
-            "right" if questions.len() > 1 => self.question_step(step + 1, cx),
-            _ => {
-                let Some(question) = questions.get(step) else {
-                    return false;
-                };
-                let Some(n) = key.parse::<usize>().ok().filter(|n| *n >= 1) else {
-                    return false;
-                };
-                if let Some((label, _)) = question.options.get(n - 1) {
-                    self.pick_option(step, label.clone(), cx);
-                } else if n == question.options.len() + 1 && step < QUESTIONS {
-                    let View::Code(view) = &self.view else {
-                        return false;
-                    };
-                    let other = view.dock.others[step].clone();
-                    other.update(cx, |state, cx| state.focus(window, cx));
-                } else {
-                    return false;
-                }
-            }
+        let values = self.question_values(&questions, cx);
+        let View::Code(view) = &self.view else {
+            return false;
+        };
+        let Some(act) = view.dock.question.key(key, &questions, &values) else {
+            return false;
+        };
+        if let Some(act) = act {
+            self.question_act(act, window, cx);
         }
         true
     }
@@ -453,8 +496,7 @@ impl Workspace {
         let Some(dock) = self.dock_mut() else {
             return;
         };
-        let custom = dock.custom.entry(question.key().to_string()).or_default();
-        *custom = typed || !question.multi || !*custom;
+        dock.question.own(&question, typed);
         cx.notify();
     }
 
@@ -464,21 +506,12 @@ impl Workspace {
             return Vec::new();
         };
         let dock = &view.dock;
-        questions
-            .iter()
-            .enumerate()
-            .map(|(ix, question)| {
-                let key = question.key();
-                let picked = dock.picked.get(key).map(Vec::as_slice).unwrap_or(&[]);
-                let custom = dock.custom.get(key).copied().unwrap_or(false);
-                let other = dock
-                    .others
-                    .get(ix)
-                    .map(|other| other.read(cx).value().to_string())
-                    .unwrap_or_default();
-                question_values(question, picked, custom, &other)
-            })
-            .collect()
+        dock.question.values(questions, |ix| {
+            let other = dock.others.get(ix);
+            other
+                .map(|other| other.read(cx).value().to_string())
+                .unwrap_or_default()
+        })
     }
 
     /// Submit the answers to the agent's questions, once each has one.
@@ -493,7 +526,11 @@ impl Workspace {
         }
         let answers = question_answers(&questions, &values);
         let receipt = question_receipt(&questions, &values);
-        self.clear_others(window, cx);
+        // The words typed stay until the answer lands, so a refusal does not lose them. A secret goes now.
+        let others = self.dock_mut().map(|dock| dock.others.clone()).unwrap_or_default();
+        for (_, other) in questions.iter().zip(others).filter(|(question, _)| question.secret) {
+            other.update(cx, |state, cx| state.set_value("", window, cx));
+        }
         self.answer(Decision::Allow, Some(receipt), None, Some(answers), cx);
     }
 
@@ -687,6 +724,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A new session the person started with Speed Fast takes fast mode once it is made. Its first turn has started,
+    /// so the agent takes it at its next model call.
+    pub(super) fn start_fast(&self, id: &str) {
+        if let Some(runs) = self.runs(id) {
+            runs.update_session(UpdateArgs {
+                thread_id: id.to_string(),
+                fast: Some(true),
+                ..UpdateArgs::default()
+            });
+        }
+    }
+
     /// Whether the session's model has fast mode (`effort::has_fast`): the model picked, else the one the agent reported
     /// running, else the one Default runs.
     pub(super) fn session_has_fast(&self, session: &CodeSession) -> bool {
@@ -732,7 +781,6 @@ impl Workspace {
                 dock.child(self.render_limit_stop(view, stop, palette, cx))
             })
             .children(self.render_continue_bar(view, palette, cx))
-            .children(self.render_waiting_messages(palette, cx))
             .children(self.render_usage_warning(palette, cx))
             // Cached on a frame where it did not change, as in the chat's dock (`composer_cache.rs`): the session's
             // output draws its transcript and not the composer. Its looping marks paint over it from their own view
@@ -756,7 +804,16 @@ impl Workspace {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = limit_stop::text(stop, chrono::Utc::now().timestamp_millis(), &chrono::Local);
+        let mut text = limit_stop::text(stop, chrono::Utc::now().timestamp_millis(), &chrono::Local);
+        if self
+            .session_accounts()
+            .is_some_and(|accounts| accounts.another_has_room())
+            || self
+                .cloud_session_accounts()
+                .is_some_and(|rows| rows.iter().any(|row| !row.checked && row.offered))
+        {
+            text = format!("{text} {}", super::session_accounts::PICK_ANOTHER);
+        }
         let (now, schedule) = (view.id.clone(), view.id.clone());
         let scheduling = stop.resets_at.map(|_| {
             let on = !stop.scheduled;
@@ -768,9 +825,6 @@ impl Workspace {
                     false,
                     palette,
                 )
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(limit_stop::SCHEDULE_HINT).build(window, cx)
-                })
             } else {
                 action_button("limit-schedule", None, tr("Turn off"), false, palette)
             };
@@ -791,9 +845,10 @@ impl Workspace {
                 action_button("limit-continue", Some(Lucide::Play), tr("Continue now"), true, palette).on_click(
                     cx.listener(move |this, _, _, cx| {
                         // As the Nexus app's Continue: the composer's draft stays where it is.
-                        if let Some(runs) = this.runs(&now) {
+                        if let Some((runs, route)) = this.routed(&now) {
                             runs.send(
-                                now.clone(),
+                                &route,
+                                nexus_desktop_sessions::send_once::new_id(),
                                 nexus_workbench::CONTINUE.to_string(),
                                 Default::default(),
                                 false,
@@ -823,14 +878,24 @@ impl Workspace {
                 _ => None,
             })
             .collect();
-        // Messages on their way to the session's machine while it is asleep, starting or reconnecting
-        // (`cloud_outgoing.rs`): first, as the oldest of what waits.
+        // Messages on their way to the session's machine while it is asleep, starting or reconnecting, that wait behind
+        // a turn or another message (`outgoing.rs`): first, as the oldest of what waits. The one that starts the next
+        // turn is in the transcript instead.
         let outgoing: Vec<&str> = if self.cloud_delivering(&view.id) {
-            self.cloud_ui.outgoing.waiting(&view.id).collect()
+            self.cloud_ui
+                .sessions
+                .outgoing()
+                .unseen_at(&view.id, &view.blocks, super::cloud_outgoing::Place::Queue)
         } else {
             Vec::new()
         };
-        if sent.is_empty() && queued.is_empty() && outgoing.is_empty() && view.dock.commands.is_empty() {
+        let waiting_rows = self.waiting_rows(palette, cx);
+        if sent.is_empty()
+            && queued.is_empty()
+            && outgoing.is_empty()
+            && waiting_rows.is_empty()
+            && view.dock.commands.is_empty()
+        {
             return None;
         }
         let outgoing_rows: Vec<AnyElement> = outgoing
@@ -844,21 +909,7 @@ impl Workspace {
                     palette,
                 )
                 .debug_selector(move || format!("on-queue-outgoing-{ix}"))
-                .child(
-                    queue_actions(ON_QUEUE_LINE).child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.muted)
-                            .whitespace_nowrap()
-                            .child(tr("Waiting for the machine")),
-                    ),
-                )
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tr(
-                        "The machine is starting. The message goes to the session once it is up.",
-                    ))
-                    .build(window, cx)
-                })
+                .tooltip(waits_tooltip)
                 .into_any_element()
             })
             .collect();
@@ -876,9 +927,7 @@ impl Workspace {
             .child(
                 queue_actions(ON_QUEUE_LINE).child(
                     icon_button(("queued-command-take-back", id), Lucide::X, palette)
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tr("Take back")).build(window, cx)
-                        })
+                        .tip_icon(tr("Take back"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.take_back_command(id, cx);
                             this.focus_composer(window, cx);
@@ -890,20 +939,14 @@ impl Workspace {
         // The row under the pointer opens to its whole message, as a stacked reply does; none opens while a rewrite
         // holds the queue or a row is dragged.
         let rewriting = view.dock.rewriting();
-        let still = rewriting.is_none() && !cx.has_active_drag();
+        // Any message rewritten, the machine's or one still on this computer: the rows rest.
+        let editing = view.dock.queued_edit.is_some();
+        let still = !editing && !cx.has_active_drag();
         let open = |row: QueueRow, text: &str| still && view.dock.hovered == Some(row) && queue_opens(text);
         let mut any_open = false;
-        let agent: SharedString = self
-            .code_session()
-            .map(|session| nexus_workbench::driver::label(session.agent).into())
-            .unwrap_or_else(|| tr("The agent"));
-        let next_step: SharedString = tr("Sent: {agent} reads it at its next step")
-            .replace("{agent}", &agent)
-            .into();
         let sent_rows: Vec<AnyElement> = sent
             .iter()
             .map(|message| {
-                let tip = next_step.clone();
                 let row = QueueRow::Sent(message.seq);
                 let opened = open(row, &message.text);
                 any_open |= opened;
@@ -914,11 +957,11 @@ impl Workspace {
                     palette,
                 )
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(row, *hovered, cx)))
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                 .into_any_element()
             })
             .collect();
         let thread = view.id.clone();
+        let can_steer = self.code_can_steer();
         // While one is rewritten in the composer (`queued_edit.rs`), it says so in its place and the others rest: dimmed,
         // their actions off, until Save or Cancel.
         let classic = !crate::paths::minimal_composer();
@@ -930,16 +973,14 @@ impl Workspace {
                     return super::queued_edit::editing_row(("queued", ix), classic, palette)
                         .child(
                             icon_button(("queued-edit-cancel", ix), Lucide::X, palette)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tr("Cancel the edit")).build(window, cx)
-                                })
+                                .aria_label(tr("Cancel the edit"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_queued_edit(window, cx);
                                 })),
                         )
                         .into_any_element();
                 }
-                if rewriting.is_some() {
+                if editing {
                     // The row's words, at rest, faded with its neighbours over `motion::HOVER` (`motion::fade_to`).
                     let resting = on_queue_row(
                         ("queued", ix),
@@ -949,7 +990,11 @@ impl Workspace {
                     )
                     .child(
                         queue_actions(ON_QUEUE_LINE)
-                            .child(text_button(("queued-steer", ix), tr("Send now"), false, palette).cursor_default())
+                            .when(can_steer, |actions| {
+                                actions.child(
+                                    text_button(("queued-steer", ix), tr("Send now"), false, palette).cursor_default(),
+                                )
+                            })
                             .child(icon_button(("queued-edit", ix), Lucide::Pencil, palette).cursor_default())
                             .child(icon_button(("queued-take-back", ix), Lucide::X, palette).cursor_default()),
                     );
@@ -958,15 +1003,10 @@ impl Workspace {
                 }
                 let (steer, cancel, edit) = (thread.clone(), thread.clone(), text.to_string());
                 let acting = view.dock.acting.contains(&seq);
-                let send_now: SharedString = tr("Send now: {agent} reads it at its next step")
-                    .replace("{agent}", &agent)
-                    .into();
                 // A queue of two or more reorders: drag a row's grip onto another row.
                 let drag = (queued.len() > 1 && !acting).then(|| {
                     let drag = QueuedDrag::new(thread.clone(), seq, queue_line(text).into(), palette);
-                    grip(("queued-grip", ix), drag, palette).tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tr("Drag to reorder")).build(window, cx)
-                    })
+                    grip(("queued-grip", ix), drag, palette).tip_icon(tr("Drag to reorder"))
                 });
                 let target = palette.hover;
                 let fresh = view.dock.fresh == Some(seq);
@@ -981,66 +1021,61 @@ impl Workspace {
                         .cursor_text()
                         .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(seq, &rewrite, window, cx)))
                 });
-                let row = on_queue_row(("queued", ix), words, drag, palette)
-                    .debug_selector(move || format!("queued-row-{seq}"))
-                    .on_hover(
-                        cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(hover, *hovered, cx)),
-                    )
-                    .when(acting, |row| row.opacity(0.5))
-                    // The row a drop would land on lights up; the dragged row itself does not.
-                    .drag_over::<QueuedDrag>(move |style, drag, _, _| {
-                        if drag.seq() == seq {
-                            style
-                        } else {
-                            style.rounded(px(8.)).bg(target)
-                        }
-                    })
-                    .on_drop(cx.listener(move |this, drag: &QueuedDrag, _, cx| this.drop_queued(drag, seq, cx)))
-                    .child(
-                        queue_actions(ON_QUEUE_LINE)
-                            .child(
-                                text_button(("queued-steer", ix), tr("Send now"), false, palette)
-                                    .tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(send_now.clone()).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.begin_queue_action(seq) {
-                                            return;
-                                        }
-                                        if let Some(runs) = this.runs(&steer) {
-                                            runs.queue_steer(steer.clone(), seq);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                icon_button(("queued-edit", ix), Lucide::Pencil, palette)
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr("Edit")).build(window, cx)
-                                    })
-                                    .on_click(
-                                        cx.listener(move |this, _, window, cx| {
+                let row =
+                    on_queue_row(("queued", ix), words, drag, palette)
+                        .debug_selector(move || format!("queued-row-{seq}"))
+                        .on_hover(
+                            cx.listener(move |this, hovered: &bool, _, cx| this.queue_row_hovered(hover, *hovered, cx)),
+                        )
+                        .when(acting, |row| row.opacity(0.5))
+                        // The row a drop would land on lights up; the dragged row itself does not.
+                        .drag_over::<QueuedDrag>(move |style, drag, _, _| {
+                            if drag.seq() == seq {
+                                style
+                            } else {
+                                style.rounded(px(8.)).bg(target)
+                            }
+                        })
+                        .on_drop(cx.listener(move |this, drag: &QueuedDrag, _, cx| this.drop_queued(drag, seq, cx)))
+                        .child(
+                            queue_actions(ON_QUEUE_LINE)
+                                .when(can_steer, |actions| {
+                                    actions.child(
+                                        text_button(("queued-steer", ix), tr("Send now"), false, palette).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if !this.begin_queue_action(seq) {
+                                                    return;
+                                                }
+                                                if let Some(runs) = this.runs(&steer) {
+                                                    runs.queue_steer(steer.clone(), seq);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    icon_button(("queued-edit", ix), Lucide::Pencil, palette)
+                                        .tip_icon(tr("Edit"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.edit_queued(seq, &edit, window, cx)
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                icon_button(("queued-take-back", ix), Lucide::X, palette)
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr("Take back")).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !this.begin_queue_action(seq) {
-                                            return;
-                                        }
-                                        if let Some(runs) = this.runs(&cancel) {
-                                            runs.queue_cancel(cancel.clone(), seq);
-                                        }
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                                        })),
+                                )
+                                .child(
+                                    icon_button(("queued-take-back", ix), Lucide::X, palette)
+                                        .tip_icon(tr("Take back"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !this.begin_queue_action(seq) {
+                                                return;
+                                            }
+                                            if let Some(runs) = this.runs(&cancel) {
+                                                runs.queue_cancel(cancel.clone(), seq);
+                                            }
+                                            this.focus_composer(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
                 // A rewrite just saved: the row's new words fade in once (`motion::fade_in`, `motion::UI`).
                 if fresh {
                     motion::fade_in(row, ("queued-fresh", seq as u64)).into_any_element()
@@ -1053,7 +1088,18 @@ impl Workspace {
         // is under them. A long queue scrolls (about five rows show), as chat's; while a row is open the cap grows by as
         // much as it can open, so the list never clips it. In the tray, a rewrite adds a note that the queue waits; the
         // classic box says it in the composer's head instead.
-        let held = (rewriting.is_some() && !classic).then(|| super::queued_edit::hold_note(palette));
+        let held = (editing && !classic).then(|| super::queued_edit::hold_note(palette));
+        // They wait for the person: Resume lets them go.
+        let resume = (!editing && self.resumable().is_some()).then(|| {
+            held_header(queued.len(), None, palette)
+                .pb(px(4.))
+                .child(
+                    text_button("code-queue-resume", tr("Resume"), true, palette)
+                        .debug_selector(|| "code-queue-resume".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx))),
+                )
+                .into_any_element()
+        });
         let cap = ON_QUEUE_CAP + if any_open { QUEUE_OPEN_EXTRA } else { 0. };
         Some(
             v_flex()
@@ -1062,6 +1108,7 @@ impl Workspace {
                 .pt(px(8.))
                 .pb(px(4.))
                 .when(classic, |rows| rows.border_b_1().border_color(palette.border))
+                .child(motion::reveal("code-on-queue-resume", resume.is_some(), resume))
                 .child(
                     v_flex()
                         .id("code-on-queue-rows")
@@ -1069,6 +1116,7 @@ impl Workspace {
                         .max_h(px(cap))
                         .overflow_y_scroll()
                         .children(outgoing_rows)
+                        .children(waiting_rows)
                         .children(sent_rows)
                         .children(queued_rows)
                         .children(command_rows),
@@ -1078,34 +1126,110 @@ impl Workspace {
         )
     }
 
-    /// The messages sent while a cloud session starts, as Queued chips: each waits behind the first message, and can
-    /// be taken back until the session is made.
-    fn render_waiting_messages(&self, palette: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let texts = self.starting_cloud()?.waiting.texts();
-        if texts.is_empty() {
-            return None;
-        }
-        let rows = texts.iter().enumerate().map(|(ix, (id, text))| {
-            let id = *id;
-            queued_chip(("waiting", id as usize), ix, text, palette).child(
-                queue_actions(QUEUED_CHIP_LINE).child(
-                    icon_button(("waiting-take-back", id as usize), Lucide::X, palette)
-                        .on_click(cx.listener(move |this, _, window, cx| this.take_back_waiting(id, window, cx))),
-                ),
-            )
-        });
-        Some(
-            v_flex()
-                .w_full()
-                .gap(px(4.))
-                .child(queued_header(
-                    texts.len(),
-                    "sent in order when the machine is ready",
-                    palette,
-                ))
-                .children(rows)
-                .into_any_element(),
-        )
+    /// The cloud session's messages still on this computer (`cloud/waiting.rs`): those sent while it starts, each
+    /// behind the first, then those behind a message on its way to its waking machine (`cloud_outgoing.rs`). Each can be
+    /// rewritten in the composer, taken back, or sent now when it waits for the turn. While one is rewritten, it says so
+    /// in its place and the others rest.
+    fn waiting_rows(&self, palette: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let View::Code(view) = &self.view else {
+            return Vec::new();
+        };
+        let editing = view.dock.rewriting_waiting();
+        let resting = view.dock.queued_edit.is_some();
+        let classic = !crate::paths::minimal_composer();
+        let row = |place: WaitingPlace, message: crate::cloud::waiting::Message| {
+            let id = message.id;
+            // Element names by queue: a start's rows keep theirs.
+            let [row_id, send_id, edit_id, remove_id, resting_id] = match place {
+                WaitingPlace::Start => [
+                    "on-queue-waiting",
+                    "waiting-send-now",
+                    "waiting-edit",
+                    "waiting-remove",
+                    "waiting-resting",
+                ],
+                WaitingPlace::Machine => [
+                    "on-queue-held",
+                    "held-send-now",
+                    "held-edit",
+                    "held-remove",
+                    "held-resting",
+                ],
+            };
+            if editing == Some((id, place)) {
+                return super::queued_edit::editing_row((row_id, id), classic, palette)
+                    .child(
+                        icon_button(("waiting-edit-cancel", id), Lucide::X, palette)
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tr("Cancel the edit")).build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_queued_edit(window, cx);
+                            })),
+                    )
+                    .into_any_element();
+            }
+            let words = match message.text.trim() {
+                "" => tr("Attached files").to_string(),
+                text => text.to_string(),
+            };
+            let words = on_queue_words(queue_line(&words), &words, false, palette);
+            if resting {
+                // At rest while another message is rewritten, faded over `motion::HOVER` (`motion::fade_to`).
+                let row = on_queue_row((row_id, id), words, None, palette).child(
+                    queue_actions(ON_QUEUE_LINE)
+                        .when(message.queued, |actions| {
+                            actions.child(text_button((send_id, id), tr("Send now"), false, palette).cursor_default())
+                        })
+                        .child(icon_button((edit_id, id), Lucide::Pencil, palette).cursor_default())
+                        .child(icon_button((remove_id, id), Lucide::X, palette).cursor_default()),
+                );
+                return motion::fade_to(row, (resting_id, id), super::queued_edit::RESTING_OPACITY).into_any_element();
+            }
+            on_queue_row((row_id, id), words, None, palette)
+                .debug_selector(move || format!("{row_id}-{id}"))
+                .child(
+                    queue_actions(ON_QUEUE_LINE)
+                        .when(message.queued, |actions| {
+                            actions.child(
+                                text_button((send_id, id), tr("Send now"), false, palette)
+                                    .debug_selector(move || format!("{send_id}-{id}"))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.send_waiting_now(place, id, cx))),
+                            )
+                        })
+                        .child(
+                            icon_button((edit_id, id), Lucide::Pencil, palette)
+                                .debug_selector(move || format!("{edit_id}-{id}"))
+                                .tip_icon(tr("Edit"))
+                                .on_click(
+                                    cx.listener(move |this, _, window, cx| this.edit_waiting(place, id, window, cx)),
+                                ),
+                        )
+                        .child(
+                            icon_button((remove_id, id), Lucide::X, palette)
+                                .debug_selector(move || format!("{remove_id}-{id}"))
+                                .aria_label(tr("Remove"))
+                                .on_click(
+                                    cx.listener(move |this, _, window, cx| this.drop_waiting(place, id, window, cx)),
+                                ),
+                        ),
+                )
+                .tooltip(waits_tooltip)
+                .into_any_element()
+        };
+        let start = self
+            .starting_cloud()
+            .map(|start| start.waiting.messages())
+            .unwrap_or_default();
+        let machine = self
+            .cloud_ui
+            .held
+            .held(&view.id)
+            .map(|held| held.messages())
+            .unwrap_or_default();
+        let start = start.into_iter().map(|message| row(WaitingPlace::Start, message));
+        let machine = machine.into_iter().map(|message| row(WaitingPlace::Machine, message));
+        start.chain(machine).collect()
     }
 
     /// The session's model and effort chips, in the composer's toolbar (`effort-menu.tsx`, the model chip beside it).
@@ -1115,13 +1239,10 @@ impl Workspace {
         };
         let shown = session.picker_values();
         let catalog = self.agent_catalog(session.agent);
-        let model_label: SharedString = match &shown.model {
-            Some(id) => session_model_label(&catalog, id).into(),
-            // The model Default runs, else the agent while its models are read: never a bare "Default model".
-            None => crate::code::default_model_name(&catalog)
-                .unwrap_or_else(|| nexus_workbench::driver::label(session.agent).to_string())
-                .into(),
-        };
+        // After a restart the agent's models are not read yet: the last turn still names the model, not the agent.
+        let ran = last_turn_model(&view.blocks, session.agent);
+        let model_label: SharedString =
+            code_model_chip_label(session, shown.model.as_deref(), shown.waiting_model, ran, &catalog).into();
         let efforts = self.session_efforts(session);
         let fast = self.session_has_fast(session);
         let effort_label: SharedString = match shown.effort {
@@ -1141,6 +1262,7 @@ impl Workspace {
         // The effort shows for a model that takes one, or while Fast lives in the panel.
         let show_effort = !efforts.is_empty() || fast;
         let mode_note = mode_note(session.agent, shown.mode);
+        let waiting = shown.waiting_model || shown.waiting_effort || shown.waiting_mode;
         let open = view.dock.menu;
         // One chip, as a new session's: "[mark] Opus 5.5 High", the model bright and the effort quieter. It opens the
         // model panel, which holds the model, the reasoning, the speed and the permissions. A mode other than the
@@ -1155,37 +1277,22 @@ impl Workspace {
                     .flex_shrink(1.)
                     .relative()
                     .child(
-                        chip(
+                        model_chip_with_mark(
                             "code-model-chip",
-                            Some(super::model_menu::harness_mark(session.agent)),
-                            model_label.clone(),
-                            open == Some(Menu::Model),
+                            ModelChipLook {
+                                maker: super::model_menu::harness_mark(session.agent),
+                                model: model_label.clone(),
+                                effort: show_effort.then(|| effort_label.clone()),
+                                shield: mode_note.as_ref().map(|note| (note.icon, note.risky)),
+                                waiting,
+                                open: open == Some(Menu::Model),
+                            },
+                            super::model_menu::session_mark(session, 14., palette),
                             palette,
                         )
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .when(show_effort, |chip| {
-                            chip.child(
-                                div()
-                                    .flex_none()
-                                    .debug_selector(|| "code-model-chip-effort".into())
-                                    .text_color(palette.muted)
-                                    .child(effort_label.clone()),
-                            )
-                        })
-                        .when_some(mode_note.clone(), |chip, note| {
-                            chip.child(
-                                gpui_kit::component::Icon::new(note.icon)
-                                    .size(px(13.))
-                                    .flex_none()
-                                    .text_color(if note.risky { palette.destructive } else { palette.muted }),
-                            )
-                        })
-                        .when(
-                            shown.waiting_model || shown.waiting_effort || shown.waiting_mode,
-                            |chip| chip.opacity(0.6),
-                        )
-                        .tooltip(move |window, cx| {
+                        // The model and effort are words on the chip. Only what it shows without words gets a
+                        // tooltip: the dim of a change that applies later, and the shield of a mode.
+                        .when(waiting || mode_note.is_some(), |chip| {
                             let mut text = model_label.to_string();
                             if let Some(effort) = &tip_effort {
                                 text = format!("{text} · Effort {effort}");
@@ -1193,10 +1300,10 @@ impl Workspace {
                             if let Some(note) = &mode_note {
                                 text = format!("{text} · {}", note.name);
                             }
-                            if shown.waiting_model || shown.waiting_effort || shown.waiting_mode {
+                            if waiting {
                                 text = format!("{text}. {}", nexus_workbench::picker_values::APPLIES_LATER);
                             }
-                            gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                            chip.tip_status(text)
                         })
                         .menu_trigger(
                             open == Some(Menu::Model),
@@ -1240,19 +1347,37 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// The levels the session's model takes (`effortOptions`): its own when the agent reported them, else the usual
-    /// ones. Empty when it takes none.
+    /// The levels the active model reports, or the catalog's choices for the selected model.
     pub(super) fn session_efforts(&self, session: &CodeSession) -> Vec<(Effort, &'static str)> {
-        let shown = session.picker_values();
-        effort::options(
+        effort::session_options(
             session.agent,
             &self.agent_catalog(session.agent),
-            shown.model.as_deref(),
+            &session.picker_values(),
+            session
+                .connection
+                .as_ref()
+                .and_then(|connection| connection.model_efforts.as_ref()),
         )
     }
 
-    /// The agent's questions (`question.tsx`): one at a time with a tab for each and a review when there are several,
-    /// each with its options under number keys and a field for your own answer.
+    /// The open session's agent, as a card names it.
+    fn asking_agent(&self) -> SharedString {
+        self.code_session()
+            .map(|session| {
+                super::session_peek::session_agent_label(session, agent_name)
+                    .to_owned()
+                    .into()
+            })
+            .unwrap_or_else(|| tr("The agent"))
+    }
+
+    /// The tallest a question or a plan may be. No permission shows beside it, but a running command can.
+    fn card_room(&self, view: &CodeView, cx: &mut Context<Self>) -> f32 {
+        let groups = usize::from(self.side.command_activity(cx).is_some());
+        view.dock.tray_layout.card_limit(&self.code_pane, groups)
+    }
+
+    /// The agent's questions (`nexus_desktop_transcript::prompts::question`).
     pub(super) fn render_question(
         &self,
         view: &CodeView,
@@ -1262,378 +1387,59 @@ impl Workspace {
     ) -> AnyElement {
         let questions = questions_of(input);
         let values = self.question_values(&questions, cx);
-        let answered = values.iter().filter(|values| !values.is_empty()).count();
-        let complete = !questions.is_empty() && answered == questions.len();
-        let name: SharedString = self
-            .code_session()
-            .map(|session| agent_name(session.agent).into())
-            .unwrap_or_else(|| tr("The agent"));
-        let blocks = input.get("isBlocking").and_then(Value::as_bool) != Some(false);
-        let stepped = questions.len() > 1;
-        let step = self.question_step_now(questions.len());
-        let reviewing = stepped && step == questions.len();
-        let title = if stepped {
-            tr("{name} has {count} questions")
-                .replace("{name}", &name)
-                .replace("{count}", &questions.len().to_string())
-        } else {
-            tr("{name} has a question").replace("{name}", &name)
+        let card = QuestionCard {
+            name: &self.asking_agent(),
+            questions: &questions,
+            values: &values,
+            draft: &view.dock.question,
+            others: &view.dock.others,
+            waits: input.get("isBlocking").and_then(Value::as_bool) != Some(false),
+            focus: &view.dock.keys.card,
+            problem: self.render_card_problem(palette, cx),
+            room: self.card_room(view, cx),
         };
-        let dock = &view.dock;
-        let field = questions.get(step).filter(|_| !reviewing).map(|question| {
-            let qx = step;
-            let key = question.key();
-            let picked = dock.picked.get(key).cloned().unwrap_or_default();
-            let custom = dock.custom.get(key).copied().unwrap_or(false);
-            let options = question.options.iter().enumerate().map(|(ox, (label, description))| {
-                let on = picked.contains(label) && (question.multi || !custom);
-                let clicked = label.clone();
-                h_flex()
-                    .id(SharedString::from(format!("question-{qx}-{ox}")))
-                    .w_full()
-                    .items_start()
-                    .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .map(|row| {
-                        if on {
-                            row.bg(palette.selected).border_1().border_color(palette.border)
-                        } else {
-                            row.bg(palette.hover)
-                        }
-                    })
-                    .hover(|style| style.bg(palette.selected))
-                    .on_click(cx.listener(move |this, _, _, cx| this.pick_option(qx, clicked.clone(), cx)))
-                    .child(keycap(ox + 1, on, question.multi, palette))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(label.clone()),
-                            )
-                            .when_some(description.clone(), |column, description| {
-                                column.child(div().text_size(px(12.5)).text_color(palette.muted).child(description))
-                            }),
-                    )
-            });
-            let other = h_flex()
-                .w_full()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .bg(palette.hover)
-                .child(
-                    div()
-                        .id(SharedString::from(format!("question-{qx}-own")))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick_custom(qx, false, cx)))
-                        .child(keycap(question.options.len() + 1, custom, question.multi, palette)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(13.))
-                        .when_some(dock.others.get(qx), |field, other| {
-                            field.child(Input::new(other).appearance(false))
-                        }),
-                );
-            v_flex()
-                .w_full()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(question.question.clone()),
-                )
-                .when(question.multi, |column| {
-                    column.child(
-                        div()
-                            .mt(px(-4.))
-                            .text_size(px(12.))
-                            .text_color(palette.muted)
-                            .child(tr("Choose one or more.")),
-                    )
-                })
-                .children(options)
-                .when(qx < QUESTIONS, |column| column.child(other))
+        let this = cx.weak_entity();
+        let on: OnQuestion = Rc::new(move |act, window, cx| {
+            // The window closed under the click: there is nothing left to answer.
+            this.update(cx, |this, cx| this.question_act(act, window, cx)).ok();
         });
-        let tabs = stepped.then(|| {
-            let tab = |id: SharedString, ix: usize, label: String, done: bool, on: bool, cx: &mut Context<Self>| {
-                h_flex()
-                    .id(id)
-                    .flex_none()
-                    .max_w(px(180.))
-                    .gap(px(6.))
-                    .pl(px(4.))
-                    .pr(px(10.))
-                    .py(px(3.))
-                    .rounded_full()
-                    .text_size(px(12.))
-                    .cursor_pointer()
-                    .text_color(if on { palette.foreground } else { palette.muted })
-                    .when(on, |tab| {
-                        tab.bg(palette.selected).border_1().border_color(palette.border)
-                    })
-                    .hover(|style| style.bg(palette.hover).text_color(palette.foreground))
-                    .on_click(cx.listener(move |this, _, _, cx| this.question_step(ix, cx)))
-                    .child(step_mark(ix, done, ix == questions.len(), palette))
-                    .child(div().truncate().child(label))
-            };
-            let mut row = h_flex().w_full().flex_wrap().gap(px(4.));
-            for (ix, question) in questions.iter().enumerate() {
-                let label = question
-                    .header
-                    .clone()
-                    .unwrap_or_else(|| tr("Question {number}").replace("{number}", &(ix + 1).to_string()));
-                row = row.child(tab(
-                    SharedString::from(format!("question-tab-{ix}")),
-                    ix,
-                    label,
-                    !values[ix].is_empty(),
-                    ix == step,
-                    cx,
-                ));
-            }
-            row.child(tab(
-                "question-tab-review".into(),
-                questions.len(),
-                tr("Review").to_string(),
-                complete,
-                reviewing,
-                cx,
-            ))
-        });
-        let review = reviewing.then(|| {
-            let rows = questions
-                .iter()
-                .zip(&values)
-                .enumerate()
-                .map(|(ix, (question, values))| {
-                    let answer = if values.is_empty() {
-                        None
-                    } else if question.secret {
-                        Some(tr("Private answer").to_string())
-                    } else {
-                        Some(values.join(", "))
-                    };
-                    receipt_row(ix, &question.question, answer, true, palette)
-                        .id(SharedString::from(format!("question-review-{ix}")))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(palette.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| this.question_step(ix, cx)))
-                });
-            v_flex().w_full().gap(px(2.)).children(rows)
-        });
-        let can_next = field.is_some() && values.get(step).is_some_and(|values| !values.is_empty());
-        card(palette)
-            .track_focus(&dock.keys.card)
-            .child(
-                h_flex()
-                    .w_full()
-                    .child(card_head(Lucide::CircleQuestionMark, title, palette))
-                    .child(div().flex_1())
-                    .when(stepped, |head| {
-                        head.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(palette.muted)
-                                .child(format!("{answered} of {} answered", questions.len())),
-                        )
-                    }),
-            )
-            .children(tabs)
-            .child(
-                div().id("question-body").max_h(px(380.)).overflow_y_scroll().child(
-                    v_flex()
-                        .gap(px(14.))
-                        .children(field)
-                        .children(review)
-                        .when(questions.is_empty(), |body| {
-                            body.child(div().text_size(px(13.)).text_color(palette.faint).child(tr(
-                                "The question could not be displayed. Skip it to ask the agent to try again.",
-                            )))
-                        }),
-                ),
-            )
-            .child(self.render_card_problem(palette, cx))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.5))
-                            .text_color(palette.faint)
-                            .child(if blocks {
-                                tr("This agent is waiting for your answer.")
-                            } else {
-                                tr("Work can continue while you answer.")
-                            }),
-                    )
-                    .child(
-                        answer_button("question-skip", tr("Skip"), false, true, palette)
-                            .on_click(cx.listener(|this, _, window, cx| this.skip_question(window, cx))),
-                    )
-                    .child(if stepped && !reviewing {
-                        answer_button("question-next", tr("Next"), true, can_next, palette)
-                            .child(enter_hint(palette))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if can_next {
-                                    this.question_next(step, cx);
-                                }
-                            }))
-                    } else {
-                        answer_button("question-submit", tr("Submit answer"), true, complete, palette)
-                            .child(enter_hint(palette))
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_answers(window, cx)))
-                    }),
-            )
-            .into_any_element()
+        question_card(card, &on, palette)
     }
 
-    /// The plan the agent wants to start on (`plan-card.tsx`'s `PlanPanel`): the plan, and the canon's four answers.
+    /// The plan the agent wants to start on (`nexus_desktop_transcript::prompts::plan`).
     pub(super) fn render_plan(
         &self,
         view: &CodeView,
+        request: &str,
         input: &Value,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let name: SharedString = self
-            .code_session()
-            .map(|session| agent_name(session.agent).into())
-            .unwrap_or_else(|| tr("The agent"));
-        let plan = plan_of(input);
-        let title = plan_title(plan);
-        card(palette)
-            .child(card_head(
-                Lucide::Map,
-                tr("{name} has a plan and wants to start on it").replace("{name}", &name),
-                palette,
-            ))
-            .when_some(title, |card, title| {
-                card.child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child(title))
+        let body = view.dock.plan.as_ref().map(|(_, body)| {
+            transcript::prose(crate::external_link::text_view(body).selectable(true), palette).into_any_element()
+        });
+        let card = PlanCard {
+            request,
+            name: &self.asking_agent(),
+            plan: plan_of(input),
+            body,
+            change: &view.dock.change,
+            canon: crate::canon_preview::transcript_actions(),
+            elsewhere: true,
+            problem: self.render_card_problem(palette, cx),
+            room: self.card_room(view, cx),
+        };
+        let this = cx.weak_entity();
+        let on: OnPlan = Rc::new(move |act, window, cx| {
+            // As for a question.
+            this.update(cx, |this, cx| match act {
+                PlanAct::Implement(mode) => this.implement_plan(mode, cx),
+                PlanAct::KeepPlanning => this.keep_planning(window, cx),
+                PlanAct::Elsewhere => this.implement_in_new_session(window, cx),
             })
-            .when_some(view.dock.plan.as_ref(), |card, (_, body)| {
-                card.child(
-                    div()
-                        .id("plan-body")
-                        .max_h(px(340.))
-                        .overflow_y_scroll()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(10.))
-                        .bg(palette.background)
-                        .text_size(px(13.5))
-                        .line_height(px(21.))
-                        .child(transcript::prose(
-                            crate::external_link::text_view(body).selectable(true),
-                            palette,
-                        )),
-                )
-            })
-            .when(plan.trim().is_empty(), |card| {
-                card.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(palette.faint)
-                        .child(tr("The plan came with no text.")),
-                )
-            })
-            .child(self.render_card_problem(palette, cx))
-            // What to change gets its own line: the answers beside it left it too narrow to read.
-            .child(h_flex().w_full().child(reason_field(&view.dock.change, palette)))
-            .child({
-                let mut row = h_flex().flex_wrap().gap(px(8.));
-                if crate::canon_preview::transcript_actions() {
-                    row = row
-                        .children(PLAN_ANSWERS.into_iter().enumerate().map(|(ix, (label, mode))| {
-                            answer_button(("plan-yes", ix), label, ix == 0, true, palette)
-                                .on_click(cx.listener(move |this, _, _, cx| this.implement_plan(mode, cx)))
-                        }))
-                        .child(
-                            answer_button("plan-keep", KEEP_PLANNING, false, true, palette)
-                                .border_color(gpui_kit::transparent_black())
-                                .tooltip({
-                                    let text = tr("{name} stops and waits; what you typed goes with it")
-                                        .replace("{name}", &name);
-                                    move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| this.keep_planning(window, cx))),
-                        )
-                        .child(
-                            text_button("plan-elsewhere", "Implement in a new session", false, palette)
-                                .ml_auto()
-                                .when(plan.trim().is_empty(), |button| button.opacity(0.4))
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Start a new session on this plan, in auto-accept edits",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .when(!plan.trim().is_empty(), |button| {
-                                    button.on_click(
-                                        cx.listener(|this, _, window, cx| this.implement_in_new_session(window, cx)),
-                                    )
-                                }),
-                        );
-                } else {
-                    row = row
-                        .child(
-                            answer_button("plan-keep", tr("Keep planning"), false, true, palette)
-                                .tooltip({
-                                    let text = tr("{name} stops and waits; what you typed goes with it")
-                                        .replace("{name}", &name);
-                                    move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| this.keep_planning(window, cx))),
-                        )
-                        .child(
-                            answer_button(
-                                "plan-elsewhere",
-                                tr("Implement in a new session"),
-                                false,
-                                !plan.trim().is_empty(),
-                                palette,
-                            )
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tr(
-                                    "Start a new session on this plan, in auto-accept edits",
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| this.implement_in_new_session(window, cx))),
-                        )
-                        .child(
-                            answer_button("plan-implement", tr("Implement"), true, true, palette)
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(tr(
-                                        "Approve the plan and let it edit files (auto-accept edits)",
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.implement_plan(PermissionMode::AcceptEdits, cx)),
-                                ),
-                        );
-                }
-                row
-            })
-            .into_any_element()
+            .ok();
+        });
+        plan_card(card, &on, palette)
     }
 
     /// The last command's error, on a card (the composer, where it shows otherwise, is hidden under the card). A used-up
@@ -1642,19 +1448,36 @@ impl Workspace {
         if let Some(line) = self.render_card_limit(palette, cx) {
             return line;
         }
-        match &self.composer.state(cx).note {
+        // The answer is on its way. A sleeping cloud machine wakes for it first, which can take a minute.
+        if let (View::Code(view), Some((_, request, ..))) = (&self.view, self.pending_request())
+            && view.dock.permissions.is_busy(&request)
+        {
+            return div()
+                .debug_selector(|| "card-sending".into())
+                .text_size(px(13.))
+                .text_color(palette.muted)
+                .child(tr("Sending your answer…"))
+                .into_any_element();
+        }
+        // Why the answer to this card failed comes first: it is about the card.
+        let failed = match (&self.view, self.pending_request()) {
+            (View::Code(view), Some((_, request, ..))) => view
+                .dock
+                .permissions
+                .error(&request)
+                .map(|error| SharedString::from(error.clone())),
+            _ => None,
+        };
+        match failed.or_else(|| self.composer.state(cx).note.clone()) {
             Some(note) => div()
                 .text_size(px(13.))
                 .text_color(palette.destructive)
-                .child(super::message_text::MessageText::new("card-problem", note.clone()))
+                .child(super::message_text::MessageText::new("card-problem", note))
                 .into_any_element(),
             None => div().into_any_element(),
         }
     }
 }
-
-/// "1. Question → answer" (`ui::receipt_row`).
-pub(super) use crate::ui::receipt_row::receipt_row;
 
 /// A hairline between a menu's groups (`ui::menu`).
 pub(super) use crate::ui::menu::menu_divider;

@@ -241,7 +241,7 @@ async fn grok_bind_failure_reports_the_error_to_gateway_after_progress_text() {
     let notice = events
         .iter()
         .find_map(|event| match &event.event {
-            WbEvent::Notice { text } if text.starts_with("Grok could not set up its session") => Some(text),
+            WbEvent::Notice { text, .. } if text.starts_with("Grok could not set up its session") => Some(text),
             _ => None,
         })
         .expect("the Grok setup failure notice");
@@ -360,9 +360,11 @@ async fn a_gateway_without_the_queue_route_is_read_again_only_every_five_minutes
     assert_eq!(Pass::NotOffered.wait(true), std::time::Duration::from_secs(300));
     assert_eq!(
         pass(refused(404, Some("computer_not_found"))).await,
-        Pass::Offered,
+        Pass::Unlisted,
         "a computer Gateway does not know is not a missing route"
     );
+    assert_eq!(Pass::Unlisted.wait(false), std::time::Duration::from_secs(300));
+    assert_eq!(Pass::Unlisted.wait(true), std::time::Duration::from_secs(15));
     assert_eq!(pass(refused(503, None)).await, Pass::Offered, "an outage polls on");
     assert_eq!(Pass::Offered.wait(false), std::time::Duration::from_secs(20));
     assert_eq!(

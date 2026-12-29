@@ -14,6 +14,7 @@
 //! Each run is kept (its exit, the last lines of its output), the last [`KEEP_RUNS`] per hook, for Settings › Hooks.
 //! A failed run also goes to [`Source::failed`], which shows a notification.
 
+use nexus_task::SpawnBoxed;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,6 +145,10 @@ pub trait Source: Send + Sync + 'static {
     /// A run failed (`body` says how), for the session `thread_id` titled `title`, on `machine` (None: this computer).
     /// The default says nothing.
     fn failed(&self, _machine: Option<&str>, _thread_id: &str, _title: &str, _body: &str) {}
+    /// A run of the schedule titled `title` did not run as expected (`body` says how): it did not start, timed out,
+    /// or was skipped while the last run still worked. `thread_id`: the run's session, if it has one. The default says
+    /// nothing.
+    fn schedule_alert(&self, _thread_id: Option<&str>, _title: &str, _body: &str) {}
 }
 
 /// One event a hook may run on.
@@ -319,7 +324,7 @@ pub async fn run_command(
 ) -> (Option<i32>, bool, String) {
     let (command, cwd, env, login) = (command.to_string(), cwd.to_path_buf(), env.to_vec(), login.clone());
     // Asking the login shell for its `PATH` blocks for a moment the first time.
-    let spawn = match tokio::task::spawn_blocking(move || setup::shell_in(&command, &cwd, &env, &login)).await {
+    let spawn = match nexus_task::spawn_blocking(move || setup::shell_in(&command, &cwd, &env, &login)).await {
         Ok(spawn) => spawn,
         Err(error) => return (None, false, format!("Could not prepare the hook: {error}")),
     };
@@ -418,7 +423,7 @@ impl Workbench {
         *self.inner.hooks.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
     }
 
-    fn hook_source(&self) -> Option<Arc<dyn Source>> {
+    pub(crate) fn hook_source(&self) -> Option<Arc<dyn Source>> {
         self.inner.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
@@ -431,7 +436,7 @@ impl Workbench {
         let task = async move { workbench.run_hooks(source, fire).await };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(task);
+                runtime.spawn_boxed(task);
             }
             // A sync command on the main thread (an archive) has no runtime: a thread of its own.
             Err(_) => {

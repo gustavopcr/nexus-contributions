@@ -8,16 +8,18 @@
 
 mod accounts;
 mod checklist;
+mod cloud_card;
 mod computer_setup;
 mod opencode_reads;
 mod plans_off;
 mod read_permissions;
 mod sandbox;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod setup_tests;
 mod sign_in_card;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -25,6 +27,7 @@ use nexus_client::agent_setup::{self, SetupOptions, SetupStep};
 use nexus_client::agents::Route;
 use nexus_client::local_agents::update::{self, UpdateCommand, UpdatePlan};
 use nexus_client::local_agents::{LocalAgent, Login};
+use nexus_desktop_ui::tooltip::Tip as _;
 use nexus_workbench::allowance;
 use nexus_workbench::event::SessionAgent;
 use nexus_workbench::plans::PlanUsage;
@@ -37,8 +40,7 @@ use crate::palette::Palette;
 /// Whether the settings nav opens this page here (true) or in the browser.
 pub const NATIVE: bool = true;
 
-pub const CLAUDE_ROUTING: crate::settings_fields::AccountField = crate::settings_fields::AccountField("agent-claude");
-pub const CODEX_ROUTING: crate::settings_fields::AccountField = crate::settings_fields::AccountField("agent-codex");
+pub use nexus_desktop_settings::map::{CLAUDE_ROUTING, CODEX_ROUTING};
 
 thread_local! {
     /// The agent whose selected profile signs in as this page opens next (`start_blockers.rs`).
@@ -65,7 +67,16 @@ pub fn build(ctx: DeviceCtx, account: Option<Ctx>, window: &mut Window, cx: &mut
     let read_permissions = cx.new(read_permissions::ReadPermissions::new);
     let opencode_reads = cx.new(|cx| opencode_reads::OpencodeReads::new(ctx.clone(), cx));
     let view = cx.new(|cx| {
-        cx.observe(&plans, |_, _, cx| cx.notify()).detach();
+        cx.observe(&plans, |page: &mut AgentsPage, plans, cx| {
+            let busy = plans.read(cx).busy;
+            // The steps read this computer's sign-in: read it again when an attempt ends, not on the next visit.
+            if sign_in_ended(page.plans_busy, busy) {
+                page.check_computer(cx);
+            }
+            page.plans_busy = busy;
+            cx.notify();
+        })
+        .detach();
         // A sign-in finished in a terminal: read it when the window comes back to the front.
         cx.observe_window_activation(window, |page: &mut AgentsPage, window, cx| {
             if window.is_window_active() {
@@ -95,6 +106,7 @@ pub fn build(ctx: DeviceCtx, account: Option<Ctx>, window: &mut Window, cx: &mut
             plans_refused: Vec::new(),
             copied: None,
             plans,
+            plans_busy: false,
             menu: None,
             updating: None,
             update_error: None,
@@ -298,6 +310,15 @@ fn sign_in_blocked(entry: &AgentEntry, local: Option<&LocalAgent>, access: &Acce
     }
 }
 
+/// The OpenCode step whose manual disclosure is open, and what it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManualDisclosure {
+    route: Route,
+    step: &'static str,
+    done: Option<bool>,
+    blocked: bool,
+}
+
 /// How the computer row reads: fine, needs the person, or not there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Health {
@@ -311,6 +332,9 @@ fn computer_line(entry: &AgentEntry, local: Option<&LocalAgent>) -> (String, Hea
     let Some(local) = local else {
         return ("Not checked yet.".into(), Health::Missing);
     };
+    if let Some(problem) = &local.problem {
+        return (problem.clone(), Health::NeedsYou);
+    }
     if !local.installed {
         return (format!("{} is not installed.", entry.name), Health::Missing);
     }
@@ -345,6 +369,11 @@ fn computer_line(entry: &AgentEntry, local: Option<&LocalAgent>) -> (String, Hea
 /// What a new session of the agent finds on this computer. `local` reads only the agent's own folder (`~/.claude`,
 /// `~/.codex`), but a new session starts on the Active account, which has a folder of its own. So when the plan
 /// accounts check found a signed-in plan for new sessions (`allowance::plan_for`), that login counts.
+/// A sign-in attempt ended: the plans were busy and are not.
+fn sign_in_ended(was_busy: bool, busy: bool) -> bool {
+    was_busy && !busy
+}
+
 fn session_local(local: Option<&LocalAgent>, plans: &[PlanUsage]) -> Option<LocalAgent> {
     let mut local = local?.clone();
     let Some(agent) = plan_agent(&local.agent)
@@ -410,6 +439,8 @@ struct AgentsPage {
     copied: Option<String>,
     /// The plan accounts on this computer.
     plans: Entity<Plans>,
+    /// Whether a sign-in was running when the plans last changed: its end checks this computer again.
+    plans_busy: bool,
     /// The account row whose "…" menu is open, by its fold key.
     menu: Option<String>,
     /// The sign-in card's private field for the code Claude's browser may show.
@@ -589,7 +620,9 @@ impl AgentsPage {
     fn pays_control(&self, entry: &AgentEntry, access: &Access, cx: &mut Context<Self>) -> Div {
         let palette = palette(cx);
         let saving = self.saving.is_some();
-        let mut track = ui::tabs(palette).flex_none();
+        let mut track = ui::tabs(palette)
+            .debug_selector(|| format!("agents-payment-{}", entry.agent))
+            .flex_none();
         for view in &entry.routes {
             let picked = entry.route == view.route;
             let locked = access.unsupported
@@ -645,8 +678,15 @@ impl AgentsPage {
     }
 
     /// One agent's section: its heading and state, who pays, this computer, and the setup steps or the command.
-    /// The `first` section's heading sits next to the Check again button, so it has no space above.
-    fn render_section(&self, entry: &AgentEntry, access: &Access, first: bool, cx: &mut Context<Self>) -> Div {
+    /// The `first` section's heading holds the page's Check again button and sits closer to the title above it.
+    fn render_section(
+        &self,
+        entry: &AgentEntry,
+        access: &Access,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let palette = palette(cx);
         let found = match &self.local {
             Load::Ready(found) => found.iter().find(|found| found.local.agent == entry.agent),
@@ -832,7 +872,14 @@ impl AgentsPage {
         let read_permissions_row = if agent == Some(SessionAgent::Antigravity) {
             Some(self.read_permissions.clone().into_any_element())
         } else if agent == Some(SessionAgent::Opencode) {
-            Some(self.opencode_reads.clone().into_any_element())
+            Some(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .debug_selector(|| "agents-opencode-permission".into())
+                    .child(self.opencode_reads.clone())
+                    .into_any_element(),
+            )
         } else {
             None
         };
@@ -848,7 +895,10 @@ impl AgentsPage {
         );
 
         let heading = h_flex()
-            .mt(px(if first { 0. } else { 28. }))
+            .when(first, |heading| {
+                heading.debug_selector(|| "agents-first-heading".into())
+            })
+            .mt(px(if first { 16. } else { 28. }))
             .mb(px(10.))
             .gap(px(10.))
             .child(
@@ -860,7 +910,16 @@ impl AgentsPage {
                     .text_color(palette.strong)
                     .child(entry.name.clone()),
             )
-            .child(status);
+            .child(status)
+            // The page's refresh. The negative margin keeps the heading at its height.
+            .when(first, |heading| {
+                heading.child(
+                    div()
+                        .debug_selector(|| "agents-check-page".into())
+                        .my(px(-(ui::CONTROL_HEIGHT - 20.) / 2.))
+                        .child(self.check_button("agents-check", cx)),
+                )
+            });
         let mut section = v_flex()
             .child(heading)
             .child(card)
@@ -877,6 +936,12 @@ impl AgentsPage {
                     palette,
                 ))
             });
+        // The OpenCode disclosure lives on the section so a check that hides the steps for a frame keeps it open.
+        let manual = (SessionAgent::parse(&entry.agent) == Some(SessionAgent::Opencode)).then(|| {
+            window.use_keyed_state(SharedString::from("agents-opencode-manual-state"), cx, |_, _| {
+                Option::<ManualDisclosure>::None
+            })
+        });
         // The step plans off stands for is the line's, so the list skips it, and goes when nothing else is left.
         let steps = if plans_line {
             plans_off::without_line(&steps)
@@ -884,6 +949,12 @@ impl AgentsPage {
             steps
         };
         let show_steps = !ready && !checking && steps.iter().any(|step| step.done != Some(true));
+        if let Some(manual) = &manual
+            && !checking
+            && !show_steps
+        {
+            manual.update(cx, |state, _| *state = None);
+        }
         let checklist_card = self
             .plans
             .read(cx)
@@ -899,7 +970,8 @@ impl AgentsPage {
             .map(sign_in_card::Shown::of);
         if show_steps {
             let blocked = sign_in_blocked(entry, local, access);
-            section = section.child(self.render_steps(entry, &steps, blocked, checklist_card.as_ref(), cx));
+            section =
+                section.child(self.render_steps(entry, &steps, blocked, checklist_card.as_ref(), manual.as_ref(), cx));
         }
         if let Some(agent) = plan_agent(&entry.agent) {
             section = section.children(accounts::section(
@@ -911,13 +983,69 @@ impl AgentsPage {
                 cx,
             ));
         }
-        // Every agent's section is a place a setup line opens ("Coding agents ›"). Claude's and Codex's anchors are
+        // Every agent's section is a place a setup line opens ("Agents and plans ›"). Claude's and Codex's anchors are
         // `CLAUDE_ROUTING` and `CODEX_ROUTING`.
         let anchor = SessionAgent::parse(&entry.agent).map(crate::setup::agent::anchor);
         match anchor {
             Some(anchor) => self.ctx.settings_fields.field(anchor, section, None, cx),
             None => section,
         }
+    }
+
+    fn opencode_controls(
+        &self,
+        step: &SetupStep,
+        context: ManualDisclosure,
+        open: bool,
+        expanded: &Entity<Option<ManualDisclosure>>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let commands = checklist::opencode_commands(step);
+        if commands.is_empty() {
+            return None;
+        }
+        let palette = palette(cx);
+        let id = step.id;
+        let label = if open { "Hide manual setup" } else { "Show manual setup" };
+        let check_first = step.done.is_none() && id == "plan_login" && !open;
+        let toggle_text = if check_first {
+            "Check sign-in instructions"
+        } else {
+            label
+        };
+        let toggle = if check_first {
+            ui::primary_button("agents-opencode-manual", toggle_text, palette)
+        } else {
+            ui::ghost_button("agents-opencode-manual", toggle_text, palette)
+        };
+        let expanded = expanded.clone();
+        let next = (!open).then_some(context);
+        let disclosure = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .debug_selector(|| "agents-opencode-manual".into())
+            .children(commands.into_iter().map(|(label, command)| {
+                v_flex()
+                    .w_full()
+                    .items_start()
+                    .min_w(px(0.))
+                    .child(ui::label(label, palette))
+                    .child(self.command_row(command, true, cx))
+            }));
+        Some(
+            v_flex()
+                .gap(px(6.))
+                .child(
+                    toggle
+                        .role(Role::Button)
+                        .aria_label(toggle_text)
+                        .aria_expanded(open)
+                        .debug_selector(|| "agents-opencode-manual-toggle".into())
+                        .on_click(move |_, _, cx| expanded.write(cx, next.clone())),
+                )
+                .when(open, |controls| controls.child(disclosure))
+                .into_any_element(),
+        )
     }
 
     /// Show who owns each step, with an in-app sign-in for supported plans.
@@ -927,16 +1055,40 @@ impl AgentsPage {
         steps: &[SetupStep],
         blocked: Option<SignInBlock>,
         card: Option<&sign_in_card::Shown>,
+        manual: Option<&Entity<Option<ManualDisclosure>>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = palette(cx);
         let can_connect = blocked.is_none();
         let done = steps.iter().filter(|step| step.done == Some(true)).count();
         let mut rows: Vec<Option<AnyElement>> = Vec::new();
+        let single = checklist::shows_one_step(&entry.agent);
+        let next = checklist::next_step(steps).map(|step| step.id);
         for (n, step) in steps.iter().enumerate() {
+            if single && Some(step.id) != next {
+                continue;
+            }
             let finished = step.done == Some(true);
             let provider = checklist_provider(step, &entry.agent);
-            let detail = checklist::detail(step, &entry.agent, provider.is_some() && can_connect);
+            let blocked_login = match (single, step.id, blocked) {
+                (true, "plan_login" | "plan_relogin", Some(SignInBlock::PlansOff)) => Some("Personal plans are off."),
+                (true, "plan_login" | "plan_relogin", Some(SignInBlock::Install)) => Some("Install OpenCode first."),
+                (true, "plan_login" | "plan_relogin", None) if self.plans.read(cx).busy => {
+                    Some("Another sign-in is running.")
+                }
+                _ => None,
+            };
+            let detail = if let Some(reason) = blocked_login {
+                crate::setup::locked::reason(reason, palette)
+                    .debug_selector(|| "agents-opencode-blocked".into())
+                    .into_any_element()
+            } else {
+                ui::setting_detail(
+                    checklist::detail(step, &entry.agent, provider.is_some() && can_connect),
+                    palette,
+                )
+                .into_any_element()
+            };
             let mark = h_flex()
                 .flex_none()
                 .justify_center()
@@ -954,27 +1106,77 @@ impl AgentsPage {
                     }
                 });
             let title_text = match provider {
+                _ if blocked_login.is_some() && step.id == "plan_relogin" => {
+                    "OpenCode bills the API, not your plan".into()
+                }
+                _ if blocked_login.is_some() => "OpenCode sign-in".into(),
+                _ if single => checklist::opencode_title(step),
                 Some(agent) if step.id == "plan_login" => {
                     format!("Connect your {} plan", super::subscriptions::vendor(agent))
                 }
                 _ => step.text.clone(),
             };
             let title = h_flex()
+                .when(single, |title| title.debug_selector(|| "agents-opencode-title".into()))
                 .gap(px(8.))
-                .child(div().text_size(px(13.)).text_color(palette.strong).child(title_text))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.strong)
+                        .when(single && step.id == "route_unsupported", |label| {
+                            label.debug_selector(|| "agents-opencode-route-reason".into())
+                        })
+                        .child(title_text),
+                )
                 .when(step.who == "admin" && !finished, |title| {
                     title.child(ui::pill("Admin", palette))
                 });
+            let context = ManualDisclosure {
+                route: entry.route,
+                step: step.id,
+                done: step.done,
+                blocked: blocked_login.is_some(),
+            };
+            let open = manual.is_some_and(|manual| {
+                manual.update(cx, |state, _| {
+                    if state.as_ref().is_some_and(|open| *open != context) {
+                        *state = None;
+                    }
+                    state.as_ref() == Some(&context)
+                })
+            });
+            let controls = if single && blocked_login.is_none() {
+                manual.and_then(|manual| self.opencode_controls(step, context, open, manual, cx))
+            } else {
+                None
+            };
+            let blocker = steps.iter().find(|other| {
+                single
+                    && other.id != step.id
+                    && other.done != Some(true)
+                    && (other.id == "route_unsupported" || other.who == "admin")
+            });
+            let command = (!single).then(|| step.command.as_ref().filter(|_| !finished)).flatten();
             let row = ui::card_row()
                 .when(finished, |row| row.opacity(0.6))
                 .child(mark)
                 .child(
                     v_flex()
+                        .when(single, |row| {
+                            row.debug_selector(|| format!("agents-step-opencode-{}", step.id))
+                        })
                         .flex_1()
                         .min_w(px(0.))
                         .gap(px(2.))
                         .child(title)
-                        .child(ui::setting_detail(detail, palette)),
+                        .child(detail)
+                        .when_some(blocker, |row, blocker| {
+                            row.child(
+                                ui::setting_detail(blocker.text.clone(), palette)
+                                    .debug_selector(|| "agents-opencode-route-reason".into()),
+                            )
+                        })
+                        .children(controls),
                 )
                 .map(|row| match provider {
                     Some(agent) if card.is_none() => {
@@ -1010,8 +1212,11 @@ impl AgentsPage {
                         }))
                     }
                     Some(_) => row,
-                    None => row.when_some(step.command.as_ref().filter(|_| !finished), |row, command| {
-                        row.child(self.command(command, cx))
+                    None => row.when_some(command, |row, command| {
+                        row.child(
+                            self.command(command, cx)
+                                .debug_selector(|| "agents-step-command".into()),
+                        )
                     }),
                 });
             rows.push(Some(row.into_any_element()));
@@ -1046,7 +1251,7 @@ impl AgentsPage {
             )
             .child(ui::group(rows, palette))
             .child(ui::footnote(
-                "The steps update when you open this page again or press the refresh button.",
+                "The steps update when a sign-in ends, and when you press the refresh button.",
                 palette,
             ));
         if has_recipe(&entry.agent)
@@ -1099,19 +1304,33 @@ impl AgentsPage {
             .size(px(ui::CONTROL_HEIGHT))
             .justify_center()
             .opacity(0.5)
-            .aria_label("Checking")
-            .tooltip(|window, cx| Tooltip::new("Checking…").build(window, cx))
+            .tip_status("Checking…")
             .child(icon)
             .into_any_element()
     }
 
     /// A command in monospace with a copy button.
     fn command(&self, command: &str, cx: &mut Context<Self>) -> Div {
+        self.command_row(command, false, cx)
+    }
+
+    fn command_row(&self, command: &str, wrap: bool, cx: &mut Context<Self>) -> Div {
         let palette = palette(cx);
         let copied = self.copied.as_deref() == Some(command);
         let text = command.to_string();
+        let copy_label = if copied {
+            format!("Copied {command}")
+        } else {
+            format!("Copy {command}")
+        };
         h_flex()
-            .flex_none()
+            .map(|row| {
+                if wrap {
+                    row.w_full().items_start()
+                } else {
+                    row.flex_none()
+                }
+            })
             .gap(px(4.))
             .min_w(px(0.))
             .child(
@@ -1124,7 +1343,16 @@ impl AgentsPage {
                     .font_family(ui::MONO)
                     .text_size(px(12.))
                     .text_color(palette.foreground)
-                    .truncate()
+                    .map(|text| {
+                        if wrap {
+                            text.flex_1().whitespace_normal()
+                        } else {
+                            text.truncate()
+                        }
+                    })
+                    .when(wrap, |text| {
+                        text.debug_selector(|| format!("agents-manual-command-{command}"))
+                    })
                     .child(command.to_string()),
             )
             .child(
@@ -1134,6 +1362,11 @@ impl AgentsPage {
                     if copied { "Copied" } else { "Copy" },
                     palette,
                 )
+                .role(Role::Button)
+                .aria_label(copy_label)
+                .when(wrap, |copy| {
+                    copy.debug_selector(|| format!("agents-manual-copy-{command}"))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     this.copied = Some(text.clone());
@@ -1154,14 +1387,12 @@ fn refusal(error: &str) -> String {
 }
 
 impl Render for AgentsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
         let problem = self.plans.read(cx).problem.clone();
-        let check = self.check_button("agents-check", cx);
         let column = v_flex()
             .w_full()
             .min_w(px(0.))
-            .child(h_flex().justify_end().child(check))
             .when_some(problem, |column, problem| {
                 column.child(ui::error_line(problem, palette).mt(px(4.)))
             })
@@ -1192,7 +1423,7 @@ impl Render for AgentsPage {
         }
         let mut column = column;
         for (n, entry) in access.agents.iter().enumerate() {
-            column = column.child(self.render_section(entry, &access, n == 0, cx));
+            column = column.child(self.render_section(entry, &access, n == 0, window, cx));
         }
         column
     }
@@ -1203,9 +1434,17 @@ mod tests {
     use super::{
         Health, LocalAgent, Login, PlanUsage, Route, SessionAgent, SetupOptions, Value, agent_setup,
         checklist_provider, computer_line, from_label, heading_status, pays_line, plan_locked, read_access,
-        route_button, session_local,
+        route_button, session_local, sign_in_ended,
     };
     use nexus_client::agent_setup::SetupStep;
+
+    #[test]
+    fn the_steps_are_read_again_when_a_sign_in_attempt_ends_and_not_while_it_runs() {
+        assert!(sign_in_ended(true, false));
+        assert!(!sign_in_ended(true, true));
+        assert!(!sign_in_ended(false, false));
+        assert!(!sign_in_ended(false, true));
+    }
 
     #[test]
     fn checklist_offers_browser_login_only_for_incomplete_managed_plan_steps() {
@@ -1467,6 +1706,7 @@ fi
             installation: None,
             login: Some(Login::ApiKey),
             plan: None,
+            problem: None,
         };
         assert_eq!(
             computer_line(&access.agents[0], Some(&local)),
@@ -1511,6 +1751,7 @@ fi
             installation: None,
             login: Some(Login::SignedOut),
             plan: None,
+            problem: None,
         }
     }
 

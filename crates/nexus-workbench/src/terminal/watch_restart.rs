@@ -7,6 +7,7 @@
 use super::super::{Execution, Info, Terminals};
 use super::notice_name;
 use crate::Workbench;
+use nexus_task::SpawnBoxed;
 
 /// A watched command Nexus closed on, found at startup.
 pub(crate) struct Restarted {
@@ -21,9 +22,13 @@ pub(crate) fn restart_notice(info: &Info) -> String {
         "" => info.id.clone(),
         name => format!("\"{name}\" ({})", info.id),
     };
+    let retry = if info.user_handoff {
+        "If you still need its result, ask the person to run it again with terminal_request_user."
+    } else {
+        "Run it again if you still need its result."
+    };
     format!(
-        "The watched command {command} ended when Nexus restarted, so no exit notice came and its output is gone. Run \
-         it again if you still need its result."
+        "The watched command {command} ended when Nexus restarted, so no exit notice came and its output is gone. {retry}"
     )
 }
 
@@ -48,7 +53,7 @@ impl Terminals {
         std::mem::take(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()).restarted)
     }
 
-    fn owe_notice(&self, thread: &str, text: String) {
+    pub(crate) fn owe_notice(&self, thread: &str, text: String) {
         let mut registry = self.0.lock().unwrap_or_else(|p| p.into_inner());
         registry.owed_notices.entry(thread.into()).or_default().push(text);
     }
@@ -78,27 +83,34 @@ impl Workbench {
             let Ok(Some(record)) = self.reader().thread(&thread) else {
                 continue;
             };
-            if record.summary.archived || !self.in_scope(&record.scope) {
+            if record.summary.dormant() || !self.in_scope(&record.scope) {
                 continue;
             }
             let text = texts.join("\n");
-            let wakes = record.summary.parent_thread_id.is_some() && crate::linked::Halt::of(&record).is_none();
+            let wakes = record.summary.parent_thread_id.is_some()
+                && crate::linked::Halt::of(&record).is_none()
+                && !crate::work_owner::waits(self, &thread);
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) if wakes => {
                     let this = self.clone();
-                    runtime.spawn(async move { this.wake_restarted(&thread, text).await });
+                    runtime.spawn_boxed(async move { this.wake_restarted(&thread, text).await });
                 }
                 _ => self.owe_restart_notice(&thread, text),
             }
         }
     }
 
-    /// Starts the subsession's agent with the notice, as a turn of its own. When it cannot start, it is owed.
+    /// Starts the subsession's agent with the notice, as a turn of its own. The transcript shows the notice, never a
+    /// message in the person's name. When it cannot start, it is owed.
     async fn wake_restarted(&self, thread: &str, text: String) {
         let said = format!("{text}\n{REPORT_IT}");
-        let sent = self
-            .send_with(thread, &said, vec![], None, false, crate::SendContext::default())
-            .await;
+        let context = crate::SendContext {
+            by_nexus: Some(crate::ByNexus::Notice(Box::new(crate::event::WbEvent::notice(
+                text.clone(),
+            )))),
+            ..crate::SendContext::default()
+        };
+        let sent = self.send_with(thread, &said, vec![], None, false, context).await;
         if let Err(error) = sent {
             eprintln!("nexus-workbench: {thread}: the restart notice could not start the agent: {error}");
             self.owe_restart_notice(thread, text);
@@ -107,7 +119,7 @@ impl Workbench {
 
     /// The transcript says it now; the agent hears it with the session's next message.
     fn owe_restart_notice(&self, thread: &str, text: String) {
-        self.note_watch(thread, text.clone());
+        self.note_watch(thread, crate::event::WbEvent::notice(text.clone()));
         self.inner.terminals.owe_notice(thread, text);
     }
 }

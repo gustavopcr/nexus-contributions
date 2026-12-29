@@ -11,10 +11,12 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 mod artifact_refs;
 mod bot_menu;
 mod bots_gate;
+mod colour_theme_sync;
 mod layout;
 mod made_project;
 mod open_focus;
 mod search_column;
+mod sign_in_browser;
 mod sign_in_events;
 fn account(org: &str, person: &str) -> Account {
     Account::from_json(&json!({"tenant":{"id":org,"slug":org,"name":"Fixture organization","kind":"company"},"user":{"id":person,"personId":person,"name":"A","email":format!("{person}@example.test")},"role":"member","permissions":[]})).expect("actual account wire fixture")

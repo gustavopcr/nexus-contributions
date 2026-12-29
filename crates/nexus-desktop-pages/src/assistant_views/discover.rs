@@ -81,6 +81,8 @@ pub struct DiscoverPage {
     memory: Part<MemoryView>,
     approvals: Part<ApprovalsView>,
     catalog: Part<Vec<Offer>>,
+    /// What "Try these" shows: only what needs no connector until the catalog reads.
+    ideas: Vec<words::Idea>,
     mine: Vec<String>,
     rows: Vec<ConnectRow>,
     /// What's new this computer had not shown when Discover opened: its dots stay for this visit.
@@ -132,7 +134,7 @@ fn fresh_news() -> HashSet<&'static str> {
 
 /// The connectors a person may connect as themselves (Nexus UI's `connectRows` filter): offered, not kept off, and
 /// taking a `user` connection; each with its catalog line.
-pub fn offers_of(catalog: &Value) -> Vec<Offer> {
+fn offers_of(catalog: &Value) -> Vec<Offer> {
     catalog
         .get("connectors")
         .and_then(Value::as_array)
@@ -150,9 +152,27 @@ pub fn offers_of(catalog: &Value) -> Vec<Offer> {
             let description = item.get("description").and_then(Value::as_str).unwrap_or_default();
             (!connector.is_empty()).then(|| Offer {
                 connector,
-                line: super::super::connectors::cards::short_line(description),
+                purpose: item["purpose"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                description: super::super::connectors::cards::short_line(description),
             })
         })
+        .collect()
+}
+
+/// The connectors offered here and made available to the person, connected or not.
+fn usable_of(catalog: &Value) -> Vec<String> {
+    catalog
+        .get("connectors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("offered").and_then(Value::as_bool) != Some(false))
+        .filter(|item| item.get("usable").and_then(Value::as_bool) == Some(true))
+        .filter_map(|item| item.get("name")?.as_str().map(String::from))
         .collect()
 }
 
@@ -214,7 +234,11 @@ pub fn build(ctx: Ctx, moves: Moves, window: &mut Window, cx: &mut App) -> Entit
             ctx.gateway.query(nexus_client::connectors::CATALOG.into()),
             |page: &mut DiscoverPage, answer, _| {
                 page.catalog = match answer {
-                    Ok(answer) => Part::Ready(offers_of(&answer)),
+                    Ok(answer) => {
+                        nexus_desktop_core::agent_cards::remember_catalog(&answer);
+                        page.ideas = words::ideas_for(&usable_of(&answer));
+                        Part::Ready(offers_of(&answer))
+                    }
                     Err(_) => Part::Failed,
                 };
                 page.connect_rows();
@@ -237,6 +261,7 @@ pub fn build(ctx: Ctx, moves: Moves, window: &mut Window, cx: &mut App) -> Entit
             memory: Part::Loading,
             approvals: Part::Loading,
             catalog: Part::Loading,
+            ideas: words::ideas_for(&[]),
             mine: Vec::new(),
             rows: Vec::new(),
             fresh: fresh_news(),
@@ -262,6 +287,11 @@ impl DiscoverPage {
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ideas(&self) -> &[words::Idea] {
+        &self.ideas
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -407,7 +437,7 @@ fn list_row(
 impl DiscoverPage {
     fn try_these(&self, palette: Palette, cx: &mut Context<Self>) -> Div {
         grid(
-            words::IDEAS
+            self.ideas
                 .iter()
                 .enumerate()
                 .map(|(at, each)| {

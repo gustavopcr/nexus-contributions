@@ -117,7 +117,6 @@ pub fn run_cli(argv: &[String], ctx: &Context) -> i32 {
         return crate::mcp::serve_memory(&argv[1..], ctx);
     }
     // Hidden: the hook a `nexus claude` run with phone control adds to Claude Code (`claude_remote/hook.rs`).
-    #[cfg(unix)]
     if argv.first().map(String::as_str) == Some("__claude_hook") {
         return crate::claude_remote::hook::serve(&argv[1..]);
     }
@@ -344,7 +343,21 @@ fn dispatch(args: &Args, json: bool, style: &Style, ctx: &Context, saved: &Confi
         if words.first().map(String::as_str) == Some("start") && args.has("cloud") {
             return crate::sessions::start_cloud(words, ctx, config, args, json, style);
         }
+        if let Some(code) = crate::sessions::cloud_command(words, ctx, config, args, json, style)? {
+            return Ok(code);
+        }
+        if let Some(code) = crate::sessions::engine_command(words, ctx, config, args, json, style)? {
+            return Ok(code);
+        }
         return crate::sessions::sessions_command(words, ctx, args, json, style);
+    }
+
+    // Nexus for desktop's scheduled sessions, through the same outside access: no sign-in. Not `nexus routines`,
+    // which are Gateway's.
+    if command == "schedules" || command == "schedule" {
+        let help = ["help".to_string()];
+        let words = if args.has("help") { &help[..] } else { &rest[..] };
+        return crate::schedules::schedules_command(words, ctx, args, json, style);
     }
 
     // The Nexus app's actions (`nexus app find|do`), through the same outside access: no sign-in. Not `nexus apps`,
@@ -447,6 +460,10 @@ fn dispatch(args: &Args, json: bool, style: &Style, ctx: &Context, saved: &Confi
         }
         Some("login") => return login(args, config, ctx, style, json),
         Some("logout") => {
+            // While the token still works, Gateway forgets a Remote control yes: signing out withdraws it.
+            crate::remote_control::sign_out(ctx, config);
+            // It closes its sessions on Gateway as it stops.
+            crate::sessions::sign_out_of_engine(ctx);
             // Revoke the token on Gateway too (best effort). An API key from --with-token is only forgotten.
             let revoked = match (&config.api_key, config.kind.as_deref()) {
                 (Some(key), kind) if kind != Some("api") => cli_client(&config.url, Some(key))
@@ -748,6 +765,21 @@ fn dispatch(args: &Args, json: bool, style: &Style, ctx: &Context, saved: &Confi
         return notices::notices_command(&rest, ctx, config, style, json, args);
     }
 
+    // Removing the login item of `devices serve` asks Gateway nothing, so it works signed out too.
+    if (command == "devices" || command == "device") && rest0 == Some("serve") {
+        let cmd = Cmd {
+            core: cli_client(&config.url, config.api_key.as_deref()),
+            style,
+            json,
+            args,
+            ctx,
+            config,
+        };
+        if crate::devices_serve::only_uninstalls(&cmd) {
+            return crate::devices::devices_command(&rest, &cmd);
+        }
+    }
+
     let Some(api_key) = &config.api_key else {
         // Without an account (NEXUS_BYO_PROVIDERS): chat says how to get one or use an agent instead; any other
         // command says it needs an account, and where to make one.
@@ -806,7 +838,13 @@ fn dispatch(args: &Args, json: bool, style: &Style, ctx: &Context, saved: &Confi
                 .unwrap_or_else(|| ui_url(&config.url, &ctx.env_fn()));
             return search::search_command(&rest, &cmd, &ui);
         }
-        "analytics" => return teams::analytics_command(&cmd, None),
+        "analytics" => {
+            // The Usage tabs beside Overview and Breakdown: Coding agents, Cloud, Artifacts and Adoption.
+            if let Some(code) = rest.first().and_then(|tab| crate::usage_tabs::tab_command(tab, &cmd)) {
+                return code;
+            }
+            return teams::analytics_command(&cmd, None);
+        }
         "budget" => return teams::budget_command(&rest, &cmd),
         "budgets" => return budgets::budgets_command(&rest, &cmd),
         // Billing (Rust gateway, owners): the card on file through Stripe Checkout, an unpaid month, the statements.
@@ -859,7 +897,7 @@ fn dispatch(args: &Args, json: bool, style: &Style, ctx: &Context, saved: &Confi
         "agents" | "agent" if agent_share => return agent_share::agent_share_command(&rest[1..], &cmd),
         "agents" | "agent" => {
             let format = exports::format(&cmd)?.unwrap_or("csv");
-            let query = exports::filters(&cmd, exports::SESSION_FILTERS, None);
+            let query = exports::filters(&cmd, exports::SESSION_FILTERS, None, None);
             return exports::write_file(&cmd, "/v1/agents/sessions/export", format, &query);
         }
         "spend" => {
@@ -1411,7 +1449,7 @@ fn device_login(url: &str, ui: &str, args: &Args, ctx: &Context, style: &Style, 
                 Poll::Granted(granted) => {
                     ctx.io.progress(None);
                     let token = js_string(granted.get("access_token"));
-                    let saved = with_org(
+                    let mut saved = with_org(
                         Config {
                             url: url.to_string(),
                             api_key: Some(token),
@@ -1420,9 +1458,12 @@ fn device_login(url: &str, ui: &str, args: &Args, ctx: &Context, style: &Style, 
                         },
                         granted.get("tenant"),
                     );
+                    // "Enable Remote control on this computer?" takes a yes only within 18 hours of a sign-in.
+                    crate::remote_control::mark_signed_in(&mut saved, nexus_workbench::now_ms());
                     save_login(ctx, args, &saved)?;
-                    // A person signed in: under Gateway's device trust, this computer registers now, as the desktop
-                    // app does. A failure here never fails the sign-in.
+                    // A person signed in: under Gateway's device trust, or as the person's first device under
+                    // approvals, this computer registers now, as the desktop app does. A failure here never fails the
+                    // sign-in.
                     let had_key = crate::device_key::kept_in(ctx, url).is_some();
                     let registered = crate::this_computer::register(
                         &cli_client_with_timeout(url, saved.api_key.as_deref(), Duration::from_secs(30)),
@@ -1430,6 +1471,7 @@ fn device_login(url: &str, ui: &str, args: &Args, ctx: &Context, style: &Style, 
                         url,
                         &crate::devices::device_name(ctx),
                         crate::session_log::allow_local_cache(),
+                        true,
                     );
                     // What Gateway said holds for the next runs, which then ask nothing until it changes.
                     if saved.api_key.is_some() {
@@ -1494,20 +1536,24 @@ fn device_login(url: &str, ui: &str, args: &Args, ctx: &Context, style: &Style, 
                     ctx.io.out("");
                     if let Some(line) = crate::this_computer::sign_in_line(style, &registered, had_key) {
                         ctx.io.out(&line);
-                        // Under Gateway's trust the phone can reach this computer now: one line says how it starts
-                        // sessions here. Nothing is installed.
+                        // Under Gateway's trust the phone can reach this computer now: the person is asked to enable
+                        // Remote control, and a yes makes this computer start sessions for the phone.
                         let trusted = matches!(
                             &registered,
                             Ok(crate::this_computer::Registered {
                                 registration: crate::this_computer::Registration::Trusted { trust, .. },
                                 ..
                             }) if !trust.waits_for_opt_in()
+                        ) || matches!(
+                            &registered,
+                            Ok(crate::this_computer::Registered {
+                                registration: crate::this_computer::Registration::FirstDevice,
+                                ..
+                            })
                         );
-                        if let Some(hint) = trusted
-                            .then(|| crate::devices_serve::sign_in_hint(ctx, style))
-                            .flatten()
-                        {
-                            ctx.io.out(&hint);
+                        if trusted {
+                            ctx.io.out("");
+                            crate::remote_control::after_sign_in(ctx, &saved, &|line| ctx.io.out(&style.dim(line)));
                         }
                         ctx.io.out("");
                     }
@@ -2100,7 +2146,7 @@ fn home_launcher_rows(platform: Option<Platform>) -> impl Iterator<Item = (&'sta
             let text = if entry.billing.gateway.is_some() {
                 format!("{name} on your saved Gateway or {plan}-plan route")
             } else {
-                format!("{name} on your {plan} plan")
+                format!("{name} on {}", crate::agents::plan_route(agent).1)
             };
             (agent.command(), text)
         })
@@ -2245,7 +2291,8 @@ fn spend_lines(style: &Style, spend: &Value, manifests: &[Value], person: Option
     let limit = person.and_then(|person| n_opt(person, "limitUsd"));
     let mine = person.map(|person| n(person, "spentUsd")).unwrap_or(0.0);
     let your_limit = limit.map(|limit| {
-        let share = if limit != 0.0 { mine / limit } else { 1.0 };
+        // Spent and held, as `nexus budgets` and the web draw it.
+        let share = person.and_then(crate::budgets::limit_share).unwrap_or(0.0);
         kv(
             "Your limit",
             format!(
@@ -3104,11 +3151,18 @@ mod tests {
     fn home_lists_linux_launchers_in_order() {
         let rows: Vec<_> = home_launcher_rows(Some(Platform::Linux)).collect();
         let commands: Vec<_> = rows.iter().map(|(command, _)| *command).collect();
-        #[cfg(feature = "grok")]
-        let expected = ["claude", "codex", "agy", "grok"];
-        #[cfg(not(feature = "grok"))]
-        let expected = ["claude", "codex", "agy"];
+        let mut expected = vec!["claude", "codex", "agy", "opencode"];
+        if cfg!(feature = "grok") {
+            expected.push("grok");
+        }
+        if cfg!(feature = "copilot") && Agent::Copilot.entry().session.has_cli_launcher() {
+            expected.push("copilot");
+        }
         assert_eq!(commands, expected);
+        assert_eq!(
+            rows[3],
+            ("opencode", "OpenCode on the provider you configured in OpenCode".into())
+        );
         assert_eq!(
             rows[0],
             (

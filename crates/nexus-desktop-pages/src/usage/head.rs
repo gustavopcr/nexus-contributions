@@ -10,9 +10,7 @@ pub(super) fn range_buttons(palette: Palette, mut live: Option<(Range, &mut Cont
             let Some((picked, cx)) = live.as_mut() else {
                 return ui::disabled_button(id, range.label(), palette);
             };
-            let tip = range.tip();
             ui::tab(id, range.label(), *picked == range, palette)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_range(range, cx)))
         }))
 }
@@ -67,13 +65,20 @@ impl UsagePage {
                 )
             })
             .when(self.tab != Tab::Limits, |head| {
-                head.child(range_buttons(palette, Some((self.range, cx))))
+                // One group, so Export never wraps onto a row without the range.
+                head.child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(12.))
+                        .debug_selector(|| "usage-range-export".into())
+                        .child(range_buttons(palette, Some((self.range, cx))))
+                        .when(
+                            matches!(self.tab, Tab::Overview | Tab::Breakdown | Tab::Calls)
+                                && self.can("spend.read_all")
+                                && self.can("spend.export"),
+                            |controls| controls.child(self.render_export(palette, cx)),
+                        ),
+                )
             })
-            .when(
-                matches!(self.tab, Tab::Overview | Tab::Breakdown | Tab::Calls)
-                    && self.can("spend.read_all")
-                    && self.can("spend.export"),
-                |head| head.child(self.render_export(palette, cx)),
-            )
     }
 }

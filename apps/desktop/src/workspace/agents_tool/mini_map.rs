@@ -5,7 +5,7 @@ use super::rows::{NARROW, crew_mark};
 use super::*;
 use crate::crew_route::route_of;
 use crate::palette::Palette;
-use gpui_kit::component::tooltip::Tooltip;
+use crate::ui::tooltip::Tip as _;
 use gpui_kit::prelude::*;
 use std::collections::HashSet;
 
@@ -123,7 +123,7 @@ pub(super) fn shows(crew: &Crew, width: f32) -> bool {
 }
 
 /// A route from the parent's mark to the child's: an S curve, as the full map's edges.
-fn curve(from: Point<Pixels>, to: Point<Pixels>, dashed: bool) -> Option<Path<Pixels>> {
+fn curve(from: Point<Pixels>, to: Point<Pixels>, dashed: bool) -> Option<Path> {
     let half = MARK / 2.;
     let start = point(from.x + px(half), from.y);
     let end = point(to.x - px(half), to.y);
@@ -238,9 +238,7 @@ impl Workspace {
                         .text_color(p.muted)
                         .cursor_pointer()
                         .child(format!("+{hidden}"))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(format!("{hidden} finished · show in the list")).build(window, cx)
-                        })
+                        .tip_status(format!("{hidden} finished · show in the list"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(state) = &mut this.side.agents {
                                 state.show_finished = true;
@@ -287,7 +285,7 @@ impl Workspace {
                         )
                     })
                     .child(crew_mark(node, route_of(crew, &id), p))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .tip_status(tip)
                     .on_click(cx.listener(move |this, _, window, cx| this.mini_pick(id.clone(), window, cx))),
             );
         }

@@ -88,7 +88,10 @@ pub(crate) fn interrupt_released(workbench: &Workbench, thread_id: &str, live: &
             };
             match deferred.source {
                 InterruptSource::Child => request_active_interrupt(workbench, thread_id, state, id),
-                InterruptSource::Person | InterruptSource::Halt | InterruptSource::Spend(_) => {
+                InterruptSource::Person
+                | InterruptSource::Halt
+                | InterruptSource::Spend(_)
+                | InterruptSource::PastPlan => {
                     if !state.can_send_input() {
                         return false;
                     }
@@ -122,7 +125,8 @@ fn request_active_interrupt(workbench: &Workbench, thread_id: &str, state: &mut 
     true
 }
 
-fn send_interrupt(
+/// Interrupts the turn under way when `ready` says so, and handles what the agent's driver answers.
+pub(crate) fn send_interrupt(
     workbench: &Workbench,
     thread_id: &str,
     live: &Live,

@@ -58,6 +58,7 @@ static ACTION_PREFIXES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
         .chain(app_tools::PULL_WATCH_TOOL_NAMES)
         .chain([app_tools::SECRET_TOOL_NAME, app_tools::RELEASE_TOOL_NAME])
         .chain(nexus_agent_memory::tools::NAMES)
+        .chain(nexus_client::mcp_catalog::DOCS_TOOL_NAMES)
     {
         add(BUILTIN, tool);
     }
@@ -66,8 +67,13 @@ static ACTION_PREFIXES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
         report: true,
         browser: true,
         terminal: true,
-        app: true,
+        app: orchestra::AppActions::Full,
+        memory: true,
         bots: true,
+        awake: true,
+        bot_memory: true,
+        repositories: true,
+        bot_setup: true,
     };
     for tool in orchestra::definitions(all, true, crate::linked::SubsessionAgents::all()) {
         add(orchestra::SERVER, tool["name"].as_str().expect("app tool name"));

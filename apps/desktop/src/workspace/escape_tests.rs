@@ -110,7 +110,7 @@ fn every_overlay(window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Works
         Overlay::AddGroupMenu,
         Overlay::LocalHeadMenu,
         Overlay::StashMenu,
-        Overlay::UsageMeter,
+        Overlay::Gauge,
         Overlay::TeamSharing,
         Overlay::CodeTop(TopPanel::Meter("session".into())),
         Overlay::CodeTop(TopPanel::Grants((None, "session".into()))),
@@ -121,10 +121,12 @@ fn every_overlay(window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Works
         )),
         Overlay::ImageViewer(ImageViewer::sample()),
         Overlay::Feedback(crate::workspace::feedback_dialog::FeedbackOpen::sample(window, cx)),
+        Overlay::ArchiveAsk(crate::workspace::archive_ask::ArchiveAsk::sample(window, cx)),
         Overlay::NewBot(crate::workspace::org_scope::NewBotOpen::sample(window, cx)),
         Overlay::BotMenu(crate::workspace::sidebar_bot_menu::BotMenu {
             id: "bot".into(),
             confirm: false,
+            fresh: false,
         }),
         Overlay::AssistantMenu,
         Overlay::ConversationList,
@@ -141,7 +143,7 @@ fn every_overlay(window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Works
     every
 }
 
-const KINDS: usize = 28;
+const KINDS: usize = 29;
 
 fn kind(overlay: &Overlay) -> usize {
     match overlay {
@@ -159,7 +161,7 @@ fn kind(overlay: &Overlay) -> usize {
         Overlay::TeamMenu => 11,
         Overlay::AddGroupMenu => 12,
         Overlay::StashMenu => 13,
-        Overlay::UsageMeter => 14,
+        Overlay::Gauge => 14,
         Overlay::CodeTop(_) => 15,
         Overlay::Palette(_) => 16,
         Overlay::ImageViewer(_) => 17,
@@ -173,6 +175,7 @@ fn kind(overlay: &Overlay) -> usize {
         Overlay::SubsessionMenu(_) => 25,
         Overlay::NewBot(_) => 26,
         Overlay::BotMenu(_) => 27,
+        Overlay::ArchiveAsk(_) => 28,
     }
 }
 

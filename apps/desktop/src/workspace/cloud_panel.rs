@@ -7,22 +7,15 @@
 //! Preview shows the forwarded address in the session's Browser tab, or in the system browser when the session is no
 //! longer on screen. Watch desktop opens in the system browser: the stream is the provider's address. The calls are
 //! `nexus_cloud::desktop`'s (`Cloud::ports`, `preview`, `share` and `desktop`).
-//!
-//! Under them, the session's files ([`cloud_files`]): what its agents saved in `~/outputs`, kept by Nexus, with
-//! Download. They show whether the machine runs or not. Last, Move to…: the session menu's Move page, as the title's
-//! menu has it, since the bar has no machine chip.
-
-#[path = "cloud_files.rs"]
-mod cloud_files;
 
 use crate::workspace::MenuTrigger;
 use crate::workspace::menu_item_hover;
 use crate::workspace::overlay::{Overlay, OverlaySlot};
+use nexus_task::SpawnBoxed;
 use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -34,6 +27,7 @@ use crate::cloud::words;
 use crate::cloud::{Cloud, CloudPort};
 use crate::machines::{CloudView, NOT_HERE};
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 use crate::workspace::code_dock::menu_box;
 use crate::workspace::{View, Workspace, bar_button, glyph};
 
@@ -53,16 +47,10 @@ pub(in crate::workspace) struct CloudPanel {
     copied: bool,
     copies: u64,
     problem: Option<SharedString>,
-    /// The session's id at Gateway, for its files.
-    session: Option<String>,
-    /// The session's files, once asked.
-    files: Option<cloud_files::FilesRead>,
-    /// The file whose download link is being asked for.
-    downloading: Option<String>,
 }
 
 impl CloudPanel {
-    fn new(id: &str, machine: &str, session: Option<String>) -> CloudPanel {
+    fn new(id: &str, machine: &str) -> CloudPanel {
         CloudPanel {
             id: id.to_string(),
             machine: machine.to_string(),
@@ -72,9 +60,6 @@ impl CloudPanel {
             copied: false,
             copies: 0,
             problem: None,
-            session,
-            files: None,
-            downloading: None,
         }
     }
 }
@@ -98,7 +83,7 @@ fn on_cloud<T, F>(
     match crate::cloud::get() {
         Some(cloud) => {
             let work = work(cloud);
-            crate::code_run::runtime().spawn(async move {
+            crate::code_run::runtime().spawn_boxed(async move {
                 let _ = answer.send(work.await);
             });
         }
@@ -121,7 +106,11 @@ impl Workspace {
     /// The cloud machine session `id` runs on, if it runs on one.
     fn cloud_machine_of(&self, id: &str) -> Option<&CloudView> {
         let machine = self.session_by_id(id)?.machine.as_deref()?;
-        self.cloud_machines.iter().find(|candidate| candidate.id == machine)
+        self.cloud_ui
+            .sessions
+            .machines()
+            .iter()
+            .find(|candidate| candidate.id == machine)
     }
 
     /// The open Cloud panel, when it is session `id`'s.
@@ -139,17 +128,11 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some((machine, session)) = self
-            .cloud_machine_of(id)
-            .map(|machine| (machine.id.clone(), machine.info.session_id.clone()))
-        else {
+        let Some(machine) = self.cloud_machine_of(id).map(|machine| machine.id.clone()) else {
             return;
         };
-        self.open_overlay(Overlay::CodeTop(TopPanel::Cloud(CloudPanel::new(
-            id, &machine, session,
-        ))));
+        self.open_overlay(Overlay::CodeTop(TopPanel::Cloud(CloudPanel::new(id, &machine))));
         self.cloud_panel_follow(cx);
-        self.check_cloud_files(id, cx);
         cx.notify();
     }
 
@@ -160,7 +143,9 @@ impl Workspace {
             return;
         };
         let runs = self
-            .cloud_machines
+            .cloud_ui
+            .sessions
+            .machines()
             .iter()
             .find(|machine| machine.id == panel.machine)
             .is_some_and(running);
@@ -323,9 +308,8 @@ impl Workspace {
         let toggle = id.to_string();
         let button = bar_button("code-cloud", Lucide::Cloud, palette)
             .when(open, |button| button.bg(palette.selected))
-            .when(!open, |button| {
-                button.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            })
+            .when(open, |button| button.aria_label(tip.clone()))
+            .when(!open, |button| button.tip_icon(tip.clone()))
             .menu_trigger(
                 open,
                 cx,
@@ -391,7 +375,7 @@ impl Workspace {
                                 .hover(|style| menu_item_hover(style, palette))
                                 .on_click(cx.listener(move |this, _, _, cx| this.check_ports(&again, cx)))
                         })
-                        .tooltip(|window, cx| Tooltip::new("Check again").build(window, cx))
+                        .tip_icon("Check again")
                         .child(glyph(Lucide::RefreshCw, palette.icon).size(px(14.))),
                 ),
             );
@@ -432,30 +416,6 @@ impl Workspace {
                     ),
             );
         }
-        if let Some(files) = self.render_cloud_files(panel, palette, cx) {
-            card = card.child(files);
-        }
-        // Where it runs, and Move: the bar has no machine chip, so the panel offers the session menu's Move page.
-        let move_id = id.clone();
-        card = card.child(
-            h_flex()
-                .id("cloud-move")
-                .debug_selector(|| "cloud-move".into())
-                .mx(px(-8.))
-                .h(px(32.))
-                .px(px(8.))
-                .gap(px(8.))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|style| menu_item_hover(style, palette))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_move_page(&move_id, window, cx);
-                }))
-                .child(glyph(Lucide::ArrowRightLeft, palette.icon).size(px(14.)))
-                .child(div().flex_1().child(crate::i18n::tr("Move to…")))
-                .child(glyph(Lucide::ChevronRight, palette.faint).size(px(14.))),
-        );
         if let Some(problem) = &panel.problem {
             card = card.child(
                 div()
@@ -472,7 +432,6 @@ impl Workspace {
         let port = entry.port;
         let preview = id.to_string();
         let share = id.to_string();
-        let preview_tip: SharedString = format!("Open port {port} on this computer").into();
         h_flex()
             .id(("cloud-port", usize::from(port)))
             .h(px(32.))
@@ -513,7 +472,6 @@ impl Workspace {
                     .text_size(px(12.))
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.selected))
-                    .tooltip(move |window, cx| Tooltip::new(preview_tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.cloud_preview(&preview, port, window, cx)))
                     .child("Preview"),
             )
@@ -527,7 +485,7 @@ impl Workspace {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|style| style.bg(palette.selected))
-                    .tooltip(|window, cx| Tooltip::new("Copy a share link").build(window, cx))
+                    .tip_icon("Copy a share link")
                     .on_click(cx.listener(move |this, _, _, cx| this.cloud_share(&share, port, cx)))
                     .child(glyph(Lucide::Link2, palette.icon).size(px(14.))),
             )

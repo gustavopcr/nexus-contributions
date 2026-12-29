@@ -22,6 +22,7 @@ pub(super) struct UsagePage {
     pub(super) now_other: Load<Report>,
     pub(super) before_other: Load<Report>,
     // Breakdown.
+    pub(super) breakdown_focus: FocusHandle,
     pub(super) by: By,
     pub(super) under: Option<String>,
     pub(super) breakdown: Load<Report>,
@@ -30,6 +31,8 @@ pub(super) struct UsagePage {
     pub(super) everyone: bool,
     // Adoption.
     pub(super) adoption: Load<Adoption>,
+    // Coding agents, Cloud and Artifacts (`org.rs`).
+    pub(super) org: super::org::OrgReads,
     // Calls.
     pub(super) filters: CallFilters,
     pub(super) cursors: Vec<String>,
@@ -40,6 +43,7 @@ pub(super) struct UsagePage {
     pub(super) product_options: Vec<(String, String)>,
     pub(super) menu: Option<Menu>,
     pub(super) selected: Option<String>,
+    pub(super) call_opening: usize,
     pub(super) detail: Option<Load<Call>>,
     pub(super) pricing: HashMap<String, (f64, f64)>,
     pub(super) team_names: HashMap<String, String>,
@@ -117,6 +121,7 @@ impl UsagePage {
             before: Load::Loading,
             now_other: Load::Loading,
             before_other: Load::Loading,
+            breakdown_focus: cx.focus_handle().tab_stop(true),
             by: By::Team,
             under: None,
             breakdown: Load::Loading,
@@ -124,6 +129,7 @@ impl UsagePage {
             open_teams: HashMap::new(),
             everyone: false,
             adoption: Load::Loading,
+            org: Default::default(),
             filters: CallFilters::default(),
             cursors: Vec::new(),
             calls: Load::Loading,
@@ -133,6 +139,7 @@ impl UsagePage {
             product_options: Vec::new(),
             menu: None,
             selected: None,
+            call_opening: 0,
             detail: None,
             pricing: HashMap::new(),
             team_names: HashMap::new(),
@@ -232,6 +239,9 @@ impl UsagePage {
             Tab::Breakdown => self.load_breakdown(cx),
             Tab::Adoption => self.load_adoption(cx),
             Tab::Calls => self.load_calls(cx),
+            Tab::CodingAgents => self.load_coding_agents(cx),
+            Tab::Cloud => self.load_cloud(cx),
+            Tab::Artifacts => self.load_artifacts(cx),
             Tab::Limits => self.load_money(cx),
         }
     }
@@ -256,6 +266,7 @@ impl UsagePage {
         self.breakdown = Load::Loading;
         self.open_teams.clear();
         self.adoption = Load::Loading;
+        self.org = Default::default();
         self.cursors.clear();
         self.calls = Load::Loading;
         self.load_tab(cx);
@@ -293,6 +304,8 @@ impl UsagePage {
                 });
             }
         }
+        // "Active people": the Coding agents tab's sessions read.
+        self.load_sessions(cx);
         self.load_money(cx);
     }
 
@@ -481,6 +494,7 @@ impl UsagePage {
     pub(super) fn open_call(&mut self, id: String, cx: &mut Context<Self>) {
         self.tab = Tab::Calls;
         self.selected = Some(id.clone());
+        self.call_opening = self.call_opening.wrapping_add(1);
         self.all_fields = false;
         self.copied = false;
         let listed = match &self.calls {
@@ -851,7 +865,7 @@ pub(super) fn export_button(
 }
 
 impl Render for UsagePage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
         if !self.current() {
             return v_flex()
@@ -877,16 +891,26 @@ impl Render for UsagePage {
         }
         let (outer, column) = parts::frame();
         let head = self.render_head(palette, cx);
-        let tabs = parts::tab_row(palette).children(
-            TABS.iter()
-                .map(|(tab, label)| usage_tab(*tab, label, self.tab == *tab, palette, Some(cx))),
-        );
+        let shown: Vec<_> = TABS
+            .iter()
+            .filter(|(tab, _)| super::org::tab_shown(*tab, |permission| self.can(permission)))
+            .collect();
+        let tabs = parts::tab_row(palette)
+            .flex_wrap()
+            .children(shown.into_iter().map(|(tab, label)| {
+                usage_tab(*tab, label, self.tab == *tab, palette, Some(cx)).when(*tab == Tab::Breakdown, |button| {
+                    button.track_focus(&self.breakdown_focus)
+                })
+            }));
         let exported = self.render_exported(palette, cx);
         let body: AnyElement = match self.tab {
             Tab::Overview => self.render_overview(palette, cx).into_any_element(),
             Tab::Breakdown => self.render_breakdown(palette, cx).into_any_element(),
             Tab::Adoption => self.render_adoption(palette).into_any_element(),
-            Tab::Calls => self.render_calls(palette, cx).into_any_element(),
+            Tab::Calls => self.render_calls(palette, window, cx).into_any_element(),
+            Tab::CodingAgents => self.render_coding_agents(palette).into_any_element(),
+            Tab::Cloud => self.render_cloud(palette).into_any_element(),
+            Tab::Artifacts => self.render_artifacts(palette).into_any_element(),
             Tab::Limits => self.render_limits(palette, cx).into_any_element(),
         };
         outer

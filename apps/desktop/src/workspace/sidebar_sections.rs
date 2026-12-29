@@ -22,7 +22,7 @@ use super::overlay::OverlaySlot as _;
 use super::session_drag::RowSlot;
 use super::session_drop::{Facts, Place, Target};
 use super::session_sections::Filed;
-use super::sidebar::{HEAD_GAP, ROW, ROW_TEXT, SESSION_INDENT, Sidebar, SidebarEvent, group_head_frame, small_button};
+use super::sidebar::{HEAD_GAP, ROW, ROW_TEXT, Sidebar, SidebarEvent, small_button};
 use gpui_kit::assets::IconName as Lucide;
 
 /// The section head's + and ⋯, two small buttons and the gap between them wide, as a project head's (board H3).
@@ -35,6 +35,7 @@ use crate::i18n::tr;
 use crate::motion;
 use crate::palette::Palette;
 use crate::project_groups::{DEFAULT_SECTION, Section, section_key};
+use crate::ui::tooltip::Tip as _;
 
 /// A section's name being edited in its head. `new`: the section was just made, so Esc takes it away again while it
 /// is empty.
@@ -147,6 +148,7 @@ impl Workspace {
             from: self.listed_place(session),
             pinned: session.pinned,
             linked: super::session_tree::listed_parent(session).is_some(),
+            reorder_only: false,
             with: Vec::new(),
         };
         let target = match to {
@@ -174,7 +176,9 @@ impl Workspace {
 
     /// The "+" on a section's head: New session, as a project's "+" opens it. A section spans projects, so it opens on the
     /// project of the section's top session when that one answers, else on the one New session opens on; the person
-    /// can pick another there. The session they start goes in the section, on top (`hold_section_start`).
+    /// can pick another there. The session they start goes in the section, on top (`hold_section_start`). With
+    /// Settings › Appearance › Section in New session on, New session's section chip shows the pick and can change it;
+    /// off, a session started anywhere else goes in no section, and the person moves it later.
     pub(super) fn new_session_in_section(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay.close_section_menu();
         self.finish_section_rename(false, cx);
@@ -241,7 +245,9 @@ impl Workspace {
                 .iter()
                 .any(|server| server.id == machine && connected(&server.status))
                 || self
-                    .cloud_machines
+                    .cloud_ui
+                    .sessions
+                    .machines()
                     .iter()
                     .any(|cloud| cloud.id == machine && connected(&cloud.status))
         });
@@ -503,7 +509,8 @@ impl Workspace {
     }
     /// The sections, top first, each with its rows. A search shows only the sections it found sessions in. The default
     /// section (`project_groups::DEFAULT_SECTION`) also lists `chats`, the chats in no project, and, as Recents did,
-    /// shows only when it has rows or a failed read of the chats to say.
+    /// shows only when it has rows or a failed read of the chats to say. Each comes with its key ([`section_key`]). With
+    /// `mixed`, the new design's one list, a section drags anywhere in it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_sections(
         &self,
@@ -511,11 +518,12 @@ impl Workspace {
         filed: Vec<Filed<'_>>,
         chats: Vec<&crate::model::SessionSummary>,
         filtering: bool,
+        mixed: Option<std::rc::Rc<[String]>>,
         now_ms: i64,
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> Vec<(String, AnyElement)> {
         let mut chats = Some(chats);
         let sessions = self.chat_sessions.state(cx);
         let chats_failed = sessions.error().is_some() && sessions.list().is_empty() && self.account_gateway().is_some();
@@ -534,7 +542,14 @@ impl Workspace {
                 } else {
                     filtering && empty
                 };
-                (!hide).then(|| self.render_section(sb, filed, chats, filtering, now_ms, palette, window, cx))
+                let key = section_key(&filed.section.id);
+                let mixed = mixed.clone();
+                (!hide).then(|| {
+                    (
+                        key,
+                        self.render_section(sb, filed, chats, filtering, mixed, now_ms, palette, window, cx),
+                    )
+                })
             })
             .collect()
     }
@@ -546,6 +561,7 @@ impl Workspace {
         filed: Filed<'_>,
         chats: Vec<&crate::model::SessionSummary>,
         filtering: bool,
+        mixed: Option<std::rc::Rc<[String]>>,
         now_ms: i64,
         palette: Palette,
         window: &mut Window,
@@ -655,11 +671,11 @@ impl Workspace {
         let chats_failed = (section.id == DEFAULT_SECTION && self.account_gateway().is_some())
             .then(|| {
                 let sessions = self.chat_sessions.state(cx);
-                sessions.error().cloned().filter(|_| sessions.list().is_empty())
+                (sessions.error().is_some() && sessions.list().is_empty()).then_some(())
             })
             .flatten()
-            .map(|error| {
-                // The Gateway's own words stay on hover; the line says what failed and offers the retry.
+            .map(|()| {
+                // The line says what failed and offers the retry.
                 div()
                     .id("sessions-retry")
                     .px(px(8.))
@@ -667,9 +683,6 @@ impl Workspace {
                     .text_size(px(12.5))
                     .text_color(palette.destructive)
                     .cursor_pointer()
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(error.clone()).build(window, cx)
-                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(account) = this.account_gateway() {
                             account.list_sessions();
@@ -753,13 +766,15 @@ impl Workspace {
             super::project_drag::ProjectSlot {
                 key: key.clone(),
                 pinned: false,
-                listed: self
-                    .groups
-                    .groups
-                    .sections()
-                    .iter()
-                    .map(|section| section_key(&section.id))
-                    .collect(),
+                mixed: mixed.is_some(),
+                listed: mixed.unwrap_or_else(|| {
+                    self.groups
+                        .groups
+                        .sections()
+                        .iter()
+                        .map(|section| section_key(&section.id))
+                        .collect()
+                }),
             }
         });
         let head = if let Some(slot) = &slot {
@@ -791,7 +806,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = section.id.clone();
-        let selector = format!("section-{id}");
         let renaming = self
             .org_scope
             .project_ui
@@ -812,7 +826,7 @@ impl Workspace {
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
-                .child(section.name.clone())
+                .child(section_label(section))
                 .into_any_element(),
         };
         let menu_open = self.overlay.section_menu().map(String::as_str) == Some(id.as_str());
@@ -838,14 +852,14 @@ impl Workspace {
             },
         );
         let tip: SharedString = tr("New session in {section}")
-            .replace("{section}", &section.name)
+            .replace("{section}", &section_label(section))
             .into();
         let new = small_button(SharedString::from(format!("section-new-{id}")), Lucide::Plus, palette)
             .debug_selector({
                 let id = id.clone();
                 move || format!("section-new-{id}")
             })
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .tip_icon(tip)
             .on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
@@ -875,16 +889,9 @@ impl Workspace {
         );
         let renamed = renaming.is_some();
         let checked = check.is_some();
-        let head = group_head_frame(palette)
-            // The section keeps the frame's gap over it, outside its drop light (`render_section`).
-            .mt_0()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector)
-            .relative()
-            .gap(px(8.))
-            .rounded(px(crate::tokens::radius::CONTROL))
+        // The section keeps the frame's gap over it, outside its drop light (`render_section`).
+        let head = nexus_desktop_sidebar::chat_rows::section_head(&id, palette)
             .when(!renamed, |head| head.cursor_pointer())
-            .hover(|style| style.bg(palette.hover))
             // A click folds it or opens it, as a project head's does; not while its name is edited in it.
             .when(!renamed, |head| {
                 let id = id.clone();
@@ -921,10 +928,14 @@ impl Workspace {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .right(px(4.))
+                        .right(px(5.))
                         .w(px(ACTIONS))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 )
+            })
+            // The new design marks a section with a list, beside the projects' folders.
+            .when(crate::paths::new_design(), |head| {
+                head.child(crate::ui::buttons::icon_slot(super::glyph(Lucide::List, palette.icon)))
             })
             .child(name)
             .when_some(hidden_state, |head, state| {
@@ -990,47 +1001,33 @@ impl Workspace {
         all: bool,
         cx: &mut Context<Self>,
     ) -> (Vec<bool>, usize) {
-        let mut keep: Vec<bool> = Vec::new();
-        for (session, depth) in tree {
-            if *depth == 0 || keep.is_empty() {
-                keep.push(false);
-            }
+        let keep = super::sessions_list::keep_families(tree.iter().map(|(session, depth)| {
             let open = self.session_open(session);
             let loud = matches!(self.session_mark(session, cx), Status::NeedsYou | Status::Running);
-            *keep.last_mut().expect("a top row") |= open || loud || session.pinned;
-        }
+            (*depth, open || loud || session.pinned)
+        }));
         super::sessions_list::limited(&keep, all)
     }
 }
 
 /// The rows of `tree` whose top row `shown` keeps.
 pub(super) fn keep_shown<'a>(tree: &[(&'a CodeSession, usize)], shown: &[bool]) -> Vec<(&'a CodeSession, usize)> {
-    let mut top = 0;
-    tree.iter()
-        .copied()
-        .enumerate()
-        .filter(|(at, (_, depth))| {
-            if *depth == 0 && *at > 0 {
-                top += 1;
-            }
-            shown.get(top).copied().unwrap_or(true)
-        })
-        .map(|(_, row)| row)
-        .collect()
+    let shown = super::sessions_list::in_shown_family(tree.iter().map(|(_, depth)| *depth), shown);
+    let rows = tree.iter().copied().zip(shown);
+    rows.filter(|(_, shown)| *shown).map(|(row, _)| row).collect()
 }
 
-/// "Show N more" under a list (a project's or a section's), in the rows' column.
-pub(super) fn show_more_link(id: String, palette: Palette) -> Stateful<Div> {
-    gpui_kit::component::h_flex()
-        .id(SharedString::from(id.clone()))
-        .debug_selector(move || id)
-        .h(px(ROW))
-        .pl(px(SESSION_INDENT))
-        .text_size(px(12.5))
-        .text_color(palette.muted)
-        .cursor_pointer()
-        .hover(|style| style.text_color(palette.foreground))
+/// A section's name as its head shows it. The default section was named "General" in the language of the day it was
+/// made; while it keeps that name, it reads in the interface's language. A name the person gave stays as typed.
+pub(super) fn section_label(section: &Section) -> SharedString {
+    if section.id == DEFAULT_SECTION && section.name == "General" {
+        tr("General")
+    } else {
+        section.name.clone().into()
+    }
 }
+
+pub(super) use nexus_desktop_sidebar::chat_rows::show_more_link;
 
 #[cfg(test)]
 #[path = "sidebar_sections_tests.rs"]

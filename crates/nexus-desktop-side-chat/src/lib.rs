@@ -17,6 +17,7 @@ pub mod host;
 mod keys;
 mod menus;
 mod message_composer;
+mod model_menu;
 pub mod operations;
 mod partials;
 mod permission;
@@ -99,8 +100,11 @@ pub struct SideChat {
     history: history::History,
     dock_height: crate::ui::floating_dock::DockHeight,
     models: Vec<Model>,
-    model_input: Entity<InputState>,
+    /// Gateway's models the Nexus agent can't run now: the model menu lists them dim, with the reason.
+    unusable: Vec<crate::model::ModelChoice>,
     models_loading: bool,
+    /// The model menu's cursor: the row it shows as chosen (`model_menu.rs`). Hovering never moves it.
+    model_cursor: usize,
     catalog_problem: Option<String>,
     rewrite: Option<composer::Rewrite>,
     /// The queued message a rewrite just saved: its new words fade in (`motion::fade_in`).
@@ -110,6 +114,8 @@ pub struct SideChat {
     runs: Runs,
     events: Vec<StoredEvent>,
     blocks: Vec<Block>,
+    /// Which waiting messages wait for the person (`resumable`).
+    queue: nexus_workbench::queued_delivery::Queue,
     texts: HashMap<usize, Entity<TextViewState>>,
     /// The parent session's file chips (`file_chips.rs`), while this side chat shows beside it: a file its answers
     /// name opens in the Workbench, as in the session.
@@ -130,7 +136,7 @@ pub struct SideChat {
     uploading: Option<crate::attachments::Draft>,
     /// Sent messages the history shows before a read brings them (`echo.rs`).
     echo: Vec<echo::Echo>,
-    /// Wakes the read loop at once, as a send lands.
+    /// Wakes the read loop at once: a send landed, or the store moved (`store_changed`).
     wake: Option<futures::channel::mpsc::UnboundedSender<()>>,
     /// Up and Down's walk through what was sent (`keys.rs`).
     recall: Option<crate::models::prompt_history::Walk>,
@@ -210,7 +216,6 @@ impl SideChat {
                 _ => {}
             }
         });
-        let model_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model identifier"));
         let (replies, mut subscriptions) = replies::Replies::new(window, cx);
         subscriptions.push(subscription);
         let mut chat = Self {
@@ -228,8 +233,9 @@ impl SideChat {
             history: Default::default(),
             dock_height: Default::default(),
             models: vec![],
-            model_input,
+            unusable: vec![],
             models_loading: false,
+            model_cursor: 0,
             catalog_problem: None,
             rewrite: None,
             fresh: None,
@@ -243,6 +249,7 @@ impl SideChat {
             runs,
             events: vec![],
             blocks: vec![],
+            queue: Default::default(),
             texts: HashMap::new(),
             files: None,
             streamed: None,
@@ -308,23 +315,24 @@ impl SideChat {
                     }
                     let id = &this.summary.id;
                     let after = this.events.last().map_or(0, |e| e.seq);
+                    // The sessions straight from the store (`wb_threads`), not `wb_overview`: the overview waits for
+                    // every agent's model discovery, which can outlast the call's time limit on every read.
                     Some((
                         this.runs
                             .call("wb_thread_events", json!({"threadId":id,"afterSeq":after})),
-                        this.runs.call("wb_overview", json!({})),
+                        this.runs.call("wb_threads", json!({})),
                     ))
                 });
-                let Ok(Some((events, overview))) = reads else {
+                let Ok(Some((events, threads))) = reads else {
                     break;
                 };
                 let result = async {
                     let events = events.await.map_err(|_| "The side chat read was lost.".to_string())??;
                     let events: Vec<StoredEvent> = serde_json::from_value(events).map_err(|e| e.to_string())?;
-                    let overview = overview
+                    let threads = threads
                         .await
                         .map_err(|_| "The side chat state was lost.".to_string())??;
-                    let summaries: Vec<ThreadSummary> =
-                        serde_json::from_value(overview["threads"].clone()).map_err(|e| e.to_string())?;
+                    let summaries: Vec<ThreadSummary> = serde_json::from_value(threads).map_err(|e| e.to_string())?;
                     Ok::<_, String>((events, summaries))
                 }
                 .await;
@@ -350,13 +358,15 @@ impl SideChat {
                 {
                     break;
                 }
-                // The next read in two seconds, or at once when a send lands (`wake`).
+                // The next read in two seconds, or at once when a send lands or the store moves (`wake`).
                 let mut timer = std::pin::pin!(cx.background_executor().timer(Duration::from_secs(2)));
                 if let futures::future::Either::Right((None, _)) =
                     futures::future::select(timer.as_mut(), futures::StreamExt::next(&mut woken)).await
                 {
                     timer.await;
                 }
+                // A burst of wakes is one read: the read about to go sees everything they announced.
+                while woken.try_recv().is_ok() {}
             }
         }));
     }
@@ -393,7 +403,11 @@ impl SideChat {
         }
         if !events.is_empty() {
             if self.allow_partial_stream {
-                crate::stream::settle(&self.summary.id, events.iter().map(|stored| &stored.event));
+                crate::stream::settle(
+                    &self.runs.source().draft_store(),
+                    &self.summary.id,
+                    events.iter().map(|stored| &stored.event),
+                );
             }
             if !self.allow_partial_stream
                 && events.iter().any(|event| {
@@ -419,7 +433,8 @@ impl SideChat {
             }
             let after = self.events.last().map_or(0, |event| event.seq);
             self.events.extend(events.into_iter().filter(|event| event.seq > after));
-            self.blocks = own_blocks(&self.events, self.summary.created_at);
+            self.blocks = own_blocks(&self.events, self.summary.created_at, self.summary.agent);
+            self.queue = own_queue(&self.events, self.summary.created_at);
             self.history
                 .versions
                 .set_groups(own_versions(&self.events, self.summary.created_at));
@@ -430,12 +445,22 @@ impl SideChat {
             };
             self.input
                 .update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+            // A finished answer's page citations are checked against the PDF an Ask draft named (`PDF: <path>` in the
+            // chat's own message), and draw as links once they are; the stored text stays (`ui::cited_answers`).
+            let named = self.blocks.iter().find_map(|block| match block.inner() {
+                Block::User { text, .. } if nexus_desktop_side::file_view::ask_path(text).is_some() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            });
             for (ix, block) in self.blocks.iter().enumerate() {
                 if let Block::Text(text) = block {
+                    nexus_desktop_ui::cited_answers::want(named.clone(), text, window, cx);
+                    let shown = nexus_desktop_ui::cited_answers::show(text, cx);
                     match self.texts.get(&ix) {
-                        Some(view) => view.update(cx, |view, cx| view.set_text(text, cx)),
+                        Some(view) => view.update(cx, |view, cx| view.set_text(&shown, cx)),
                         None => {
-                            self.texts.insert(ix, cx.new(|cx| TextViewState::markdown(text, cx)));
+                            self.texts.insert(ix, cx.new(|cx| TextViewState::markdown(&shown, cx)));
                         }
                     }
                 }
@@ -526,11 +551,22 @@ impl SideChat {
         .detach();
     }
 
+    /// The store moved: a pushed event landed, as the session's view reads it at once. Read now rather than at the
+    /// next two-second read, so tool rows, approvals and the final answer show as soon as the session's do.
+    pub fn store_changed(&self) {
+        if let Some(wake) = &self.wake
+            && let Err(error) = wake.unbounded_send(())
+        {
+            log::debug!("the side chat's read loop has ended: {error}");
+        }
+    }
+
     pub fn sync_stream(&mut self, cx: &mut Context<Self>) {
         if self.retired || !self.pending.valid() || !self.ready || !self.allow_partial_stream {
             return;
         }
-        if self.set_stream(crate::stream::text(&self.summary.id), cx) {
+        let store = self.runs.source().draft_store();
+        if self.set_stream(crate::stream::text(&store, &self.summary.id), cx) {
             cx.notify();
         }
     }
@@ -542,6 +578,19 @@ impl SideChat {
             self.follow_voice(cx);
         }
         changed
+    }
+
+    /// The citations of the answer `raw` were checked: the text views that show it draw its links.
+    pub fn show_cited(&mut self, raw: &str, cx: &mut Context<Self>) {
+        for (ix, block) in self.blocks.iter().enumerate() {
+            if let Block::Text(text) = block
+                && text == raw
+                && let Some(view) = self.texts.get(&ix)
+            {
+                let shown = nexus_desktop_ui::cited_answers::show(text, cx).to_string();
+                view.update(cx, |view, cx| view.set_text(&shown, cx));
+            }
+        }
     }
 
     fn take_stream(&mut self, text: Option<String>, cx: &mut Context<Self>) -> bool {
@@ -606,13 +655,24 @@ impl SideChat {
 }
 
 /// The side panel shows its own conversation; copied parent history only informs the agent.
-fn own_blocks(events: &[StoredEvent], since: i64) -> Vec<Block> {
-    code::blocks_at(
+fn own_blocks(events: &[StoredEvent], since: i64, agent: nexus_workbench::event::SessionAgent) -> Vec<Block> {
+    code::blocks_at_for_agent(
         events
             .iter()
             .filter(|s| s.at >= since)
             .map(|s| (s.seq, s.at, s.event.clone())),
+        Some(agent),
     )
+}
+
+/// The side thread's own waiting messages, as `own_blocks` reads them.
+fn own_queue(events: &[StoredEvent], since: i64) -> nexus_workbench::queued_delivery::Queue {
+    let own: Vec<_> = events
+        .iter()
+        .filter(|s| s.at >= since)
+        .map(|s| (s.seq, s.at, s.event.clone()))
+        .collect();
+    nexus_workbench::queued_delivery::Queue::of(&own)
 }
 
 /// Which of the side thread's own messages are versions of one edited message (`code::versions`), as `own_blocks`
@@ -659,6 +719,10 @@ impl SideChat {
     }
     pub fn test_set_blocks(&mut self, blocks: Vec<Block>) {
         self.blocks = blocks;
+    }
+    /// Says that the waiting message `seq` waits for the person.
+    pub fn test_hold(&mut self, seq: i64) {
+        self.queue.hold(seq);
     }
     pub fn test_has_files(&self) -> bool {
         self.files.is_some()

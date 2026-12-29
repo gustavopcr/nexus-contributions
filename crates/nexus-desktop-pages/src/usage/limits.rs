@@ -128,11 +128,11 @@ impl UsagePage {
         let detail = match me.limit {
             Some(limit) => format!(
                 "{} spent of {} · {} left · resets {resets}",
-                cents(me.spent),
+                spend_text(me.spent),
                 budget_text(limit),
-                cents(me.remaining.unwrap_or(0.).max(0.))
+                spend_text(me.remaining.unwrap_or(0.).max(0.))
             ),
-            None => format!("{} spent · no limit · resets {resets}", cents(me.spent)),
+            None => format!("{} spent · no limit · resets {resets}", spend_text(me.spent)),
         };
         let color = if me.at_limit {
             palette.destructive
@@ -170,10 +170,14 @@ impl UsagePage {
             Load::Ready(spend) => (spend.budget.unwrap_or(0.), spend.spent, spend.reserved, spend.remaining),
             _ => (0., 0., 0., 0.),
         };
+        let period = match &self.spend {
+            Load::Ready(spend) => spend.budget_period(),
+            _ => BudgetPeriod::Month,
+        };
 
         // The organization's budget.
         let budget_detail = match &self.spend {
-            Load::Ready(_) if budget > 0. => "Every call stops when the month's spend reaches it.".to_string(),
+            Load::Ready(_) if budget > 0. => period.stop_line().to_string(),
             Load::Ready(_) => "No budget: calls stop only at a team's cap or a person's limit.".to_string(),
             Load::Loading => "Reading the organization's spend…".to_string(),
             Load::Failed(error) => format!("The spend did not load: {error}"),
@@ -209,8 +213,8 @@ impl UsagePage {
                                 .justify_between()
                                 .text_size(px(11.))
                                 .text_color(palette.faint)
-                                .child(format!("{} spent", cents(spent)))
-                                .child(format!("{} left", cents(remaining.max(0.)))),
+                                .child(format!("{} spent", spend_text(spent)))
+                                .child(format!("{} left", spend_text(remaining.max(0.)))),
                         ),
                 );
             }
@@ -221,7 +225,7 @@ impl UsagePage {
                     } else {
                         "None".into()
                     },
-                    if budget > 0. { "a month" } else { "" },
+                    if budget > 0. { period.per() } else { "" },
                     palette,
                 )
                 .child(
@@ -229,7 +233,15 @@ impl UsagePage {
                         .text_size(px(11.))
                         .text_color(palette.faint)
                         .debug_selector(|| "usage-limits-resets".into())
-                        .child(format!("Resets {}", short_date(&budgets.resets_at))),
+                        .child(format!(
+                            "Resets {}",
+                            short_date(match &self.spend {
+                                Load::Ready(Spend {
+                                    resets_at: Some(at), ..
+                                }) => at,
+                                _ => &budgets.resets_at,
+                            })
+                        )),
                 ),
             );
             if self.edit_allowed(&Edit::Budget) && !self.mutating() {
@@ -482,7 +494,7 @@ impl UsagePage {
                             div()
                                 .text_size(px(13.))
                                 .text_color(palette.foreground)
-                                .child(cents(person.spent)),
+                                .child(spend_text(person.spent)),
                         )
                         .child(
                             div()

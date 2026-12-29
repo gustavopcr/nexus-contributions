@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use nexus_desktop_ui::format::usd_decimal;
 
 /// A row's figures (`UsageFigures`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -240,13 +241,6 @@ impl Range {
         }
     }
 
-    pub(super) fn tip(self) -> String {
-        match self {
-            Range::Last(days) => format!("Last {days} days"),
-            Range::Month => "Since the 1st, UTC: the budget's month".into(),
-        }
-    }
-
     /// The range's days on `today` (days since 1970), and the days it compares against. This month compares against
     /// the same days of last month, cut at its end: Nov 1 to 30 against Oct 1 to 30, Mar 1 to 31 against Feb 1 to 28.
     pub(super) fn span(self, today: i64) -> Span {
@@ -310,6 +304,37 @@ impl Spend {
             period: text_of(value, "budgetPeriod"),
             resets_at: text_of(value, "resetsAt"),
         })
+    }
+
+    /// The period the budget and `spent` cover: a day, a week or a month.
+    pub(super) fn budget_period(&self) -> BudgetPeriod {
+        BudgetPeriod::of(self.period.as_deref())
+    }
+
+    /// The first day of the budget's current period, as days since the epoch: a day or a week before `resetsAt`,
+    /// else the first of `today`'s month.
+    pub(super) fn period_start(&self, today: i64) -> i64 {
+        let reset_day = self
+            .resets_at
+            .as_deref()
+            .and_then(chrono_lite::parse)
+            .map(|at| at.div_euclid(86_400));
+        match (self.budget_period(), reset_day) {
+            (BudgetPeriod::Day, Some(reset)) => reset - 1,
+            (BudgetPeriod::Week, Some(reset)) => reset - 7,
+            _ => first_of_month(today),
+        }
+    }
+}
+
+/// Overview's "Active people" figure: the people with a session started in the range, as the web counts active
+/// engineers, so a person on their own plan with no metered spend counts. None when the sessions read failed, is not
+/// the organization's, or has no count: the figure then leaves the board, never a 0.
+pub(super) fn active_people(sessions: &Load<Option<SessionStats>>) -> Option<String> {
+    match sessions {
+        Load::Loading => Some("…".into()),
+        Load::Ready(Some(stats)) if !stats.member => stats.people.map(ui::count),
+        _ => None,
     }
 }
 
@@ -468,6 +493,11 @@ pub(super) struct Stack {
     pub(super) max: f64,
 }
 
+/// Subtraction can leave a fraction of a microdollar. Reports have six decimal places.
+pub(super) fn report_difference(value: f64) -> f64 {
+    (value * 1_000_000.).round() / 1_000_000.
+}
+
 /// The report as stacked columns: the top three groups in hues, the rest as one grey Other (`stackOf`).
 pub(super) fn stack_of(report: &Report) -> Stack {
     let mut ranked: Vec<&Group> = report.groups.iter().filter(|group| group.figures.spent > 0.).collect();
@@ -491,7 +521,7 @@ pub(super) fn stack_of(report: &Report) -> Stack {
                 .iter()
                 .map(|group| *day.groups.get(&group.key).unwrap_or(&0.))
                 .collect();
-            let other = (day.figures.spent - values.iter().sum::<f64>()).max(0.);
+            let other = report_difference(day.figures.spent - values.iter().sum::<f64>()).max(0.);
             let mut values = values;
             values.push(other);
             Column {
@@ -512,7 +542,7 @@ pub(super) fn stack_of(report: &Report) -> Stack {
             key: "__other".into(),
             label: "Other".into(),
             hue: 0,
-            total: other,
+            total: report_difference(other),
         });
     } else {
         for column in &mut columns {
@@ -580,7 +610,7 @@ pub(super) fn movers(sets: &[(&str, &Report, &Report)]) -> Vec<(String, String, 
             let previous = before.groups.iter().find(|g| &g.key == key);
             let was = previous.map(|g| g.figures.spent).unwrap_or(0.);
             let is = current.map(|g| g.figures.spent).unwrap_or(0.);
-            let change = is - was;
+            let change = report_difference(is - was);
             if change.abs() < 0.01 {
                 continue;
             }
@@ -764,26 +794,6 @@ impl CallPage {
     }
 }
 
-/// A decimal dollar string as money, from its digits: whole cents keep two places, smaller amounts keep theirs.
-pub(super) fn usd_decimal(value: &str) -> String {
-    let trimmed = value.trim();
-    let (sign, rest) = trimmed.strip_prefix('-').map(|r| ("-", r)).unwrap_or(("", trimmed));
-    let Some((whole, fraction)) = rest.split_once('.') else {
-        return match rest.parse::<u64>() {
-            Ok(n) => format!("{sign}${}.00", ui::count(n)),
-            Err(_) => value.to_string(),
-        };
-    };
-    let fraction = fraction.trim_end_matches('0');
-    let fraction = format!("{fraction:0<2}");
-    let whole = whole
-        .parse::<u64>()
-        .map(ui::count)
-        .unwrap_or_else(|_| whole.to_string());
-    let zero = whole == "0" && fraction.chars().all(|c| c == '0');
-    format!("{}${whole}.{fraction}", if zero { "" } else { sign })
-}
-
 pub(super) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
@@ -911,14 +921,21 @@ pub(super) enum Tab {
     Breakdown,
     Adoption,
     Calls,
+    CodingAgents,
+    Cloud,
+    Artifacts,
     Limits,
 }
 
-pub(super) const TABS: [(Tab, &str); 5] = [
+/// Every tab in order. Cloud and Artifacts show only to owners and admins (`org::tab_shown`).
+pub(super) const TABS: [(Tab, &str); 8] = [
     (Tab::Overview, "Overview"),
     (Tab::Breakdown, "Breakdown"),
     (Tab::Calls, "Calls"),
     (Tab::Adoption, "Adoption"),
+    (Tab::CodingAgents, "Coding agents"),
+    (Tab::Cloud, "Cloud"),
+    (Tab::Artifacts, "Artifacts"),
     (Tab::Limits, "Limits"),
 ];
 

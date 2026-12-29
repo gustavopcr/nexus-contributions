@@ -11,7 +11,9 @@ use nexus_agent_memory::Sharing;
 
 use super::Workspace;
 use super::cloud_default::{RunDefault, Why, default_for};
+use super::new_project::default_project_folder;
 use crate::models::project_store::remotes_key;
+pub(super) use crate::project_groups::RunAt;
 
 /// One repository of the project, as this computer has it.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,12 +25,38 @@ pub(super) struct HereRepo {
 }
 
 /// Where the project's new sessions run.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct RunsHere {
-    /// They run in the cloud.
-    pub cloud: bool,
+    pub at: RunAt,
+    /// The server the control offers, `(id, name)`: the one `at` names on This computer, the picked one on Servers.
+    pub server: Option<(String, String)>,
     /// Why the cloud can't be picked now.
     pub blocked: Option<&'static str>,
+}
+
+impl RunsHere {
+    /// Where Gateway project `id`'s new sessions run, with server `picked` offered (Servers) or the one they run on.
+    pub(super) fn of(workspace: &Workspace, id: &str, offline: bool, picked: Option<&str>) -> RunsHere {
+        let blocked = cloud_blocked(offline);
+        let at = match workspace.groups.groups.run_at(id) {
+            // The cloud can't be picked now: they run here.
+            RunAt::Cloud if blocked.is_some() => RunAt::Here,
+            at => at,
+        };
+        let shown = picked.or(match &at {
+            RunAt::Server(server) => Some(server.as_str()),
+            _ => None,
+        });
+        let server = shown.map(|id| {
+            let name = workspace
+                .servers
+                .iter()
+                .find(|server| server.id == id)
+                .map_or_else(|| id.to_string(), |server| server.name.to_string());
+            (id.to_string(), name)
+        });
+        RunsHere { at, server, blocked }
+    }
 }
 
 /// This computer's settings for one project, as the page draws them.
@@ -37,6 +65,8 @@ pub(super) struct Here {
     /// The project's copies here: a Gateway project's own folder (none before it is set up), or the local project.
     pub locals: Vec<String>,
     pub folder: Option<PathBuf>,
+    /// Where Set up clones a Gateway project with no folder here: the app's projects folder, by its name.
+    pub clone_to: Option<PathBuf>,
     /// A Gateway project's repositories in the folder.
     pub repos: Vec<HereRepo>,
     /// A Gateway project's run place.
@@ -47,9 +77,39 @@ pub(super) struct Here {
     pub trust_reading: bool,
     pub memory: Option<Sharing>,
     pub memory_saving: bool,
-    pub pinned: bool,
-    /// A Gateway project hidden on this computer; None for a local project.
-    pub hidden: Option<bool>,
+    /// Its set-up dialog, minimized while it clones: what the Folder section shows in place of the two choices.
+    pub setting_up: Option<SettingUp>,
+}
+
+/// A minimized set-up, as This computer shows it (design `pag_Lylhs3qxxqnE`, board C3).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SettingUp {
+    /// "Cloning owner/name", or the setup's step.
+    pub now: String,
+    /// How many repositories are in, of how many.
+    pub done: usize,
+    pub total: usize,
+    /// A clone failed: Open shows why.
+    pub failed: bool,
+}
+
+impl SettingUp {
+    /// The row's line under its name.
+    pub(super) fn line(&self) -> String {
+        if self.failed {
+            return "The set-up stopped. Open it to see why.".into();
+        }
+        let noun = if self.total == 1 { "repository" } else { "repositories" };
+        format!("{} of {} {noun} in, then its setup runs.", self.done, self.total)
+    }
+
+    /// How far it has come, 0 to 1.
+    pub(super) fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            return 0.;
+        }
+        self.done as f32 / self.total as f32
+    }
 }
 
 /// The line under New sessions run when the cloud can't be picked: only while Nexus can't be reached. Setup never
@@ -87,6 +147,24 @@ pub(super) fn repos_in(
             }
         })
         .collect()
+}
+
+/// Gateway project `id`'s set-up dialog at a place (this computer, or server `server`), while minimized and not yet
+/// ready.
+pub(super) fn setting_up(workspace: &Workspace, id: &str, server: Option<&str>, cx: &App) -> Option<SettingUp> {
+    let here = workspace.groups.clone_here.as_ref()?;
+    let dialog = here.dialog.read(cx);
+    let at = dialog.server.as_ref().map(|on| on.id.as_str());
+    if dialog.project_id != id || dialog.minimized.is_none() || here.ready || at != server {
+        return None;
+    }
+    let (now, done, total) = dialog.progress();
+    Some(SettingUp {
+        now: now.to_string(),
+        done,
+        total,
+        failed: dialog.phase() == super::project_clone_here::Phase::Failed,
+    })
 }
 
 /// The copies here of the page's project: Gateway project `gateway`'s own folder, else local project `row`.
@@ -131,40 +209,29 @@ impl Here {
             locals: locals.clone(),
             ..Here::default()
         };
-        match gateway {
-            Some(id) => {
-                let mode = workspace.org_scope.projects_mode.read(cx);
-                let project = mode
-                    .gateway_projects()
-                    .and_then(|listed| listed.projects.iter().find(|project| project.id == id));
-                let repos: Vec<(String, String)> = project
-                    .map(|project| {
-                        project
-                            .repos
-                            .iter()
-                            .map(|repo| (repo.key.clone(), repo.full_name.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let folder_key = first
-                    .and_then(|local| workspace.projects.iter().find(|project| &project.id == local))
-                    .and_then(|project| remotes_key(&project.remotes));
-                here.repos = repos_in(here.folder.as_deref(), folder_key.as_deref(), &repos);
-                let blocked = cloud_blocked(mode.offline());
-                here.runs = Some(RunsHere {
-                    cloud: blocked.is_none() && !workspace.groups.groups.runs_here(id),
-                    blocked,
-                });
-                here.pinned = workspace.groups.groups.gateway_pin(id).unwrap_or(false);
-                here.hidden = Some(workspace.groups.groups.gateway_hidden(id));
+        if let Some(id) = gateway {
+            let mode = workspace.org_scope.projects_mode.read(cx);
+            let project = mode
+                .gateway_projects()
+                .and_then(|listed| listed.projects.iter().find(|project| project.id == id));
+            let repos: Vec<(String, String)> = project
+                .map(|project| {
+                    project
+                        .repos
+                        .iter()
+                        .map(|repo| (repo.key.clone(), repo.full_name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let folder_key = first
+                .and_then(|local| workspace.projects.iter().find(|project| &project.id == local))
+                .and_then(|project| remotes_key(&project.remotes));
+            here.repos = repos_in(here.folder.as_deref(), folder_key.as_deref(), &repos);
+            if here.folder.is_none() {
+                here.clone_to = project.and_then(|project| default_project_folder(&mode.name_of(project)));
+                here.setting_up = setting_up(workspace, id, None, cx);
             }
-            None => {
-                here.pinned = workspace
-                    .projects
-                    .iter()
-                    .find(|project| project.id == row)
-                    .is_some_and(|project| project.pinned);
-            }
+            here.runs = Some(RunsHere::of(workspace, id, mode.offline(), None));
         }
         here
     }
@@ -212,25 +279,12 @@ impl Here {
         workspace.save_project_memory(&locals, sharing, cx);
     }
 
-    /// New sessions of Gateway project `id` run in the cloud (`cloud`) or here.
-    pub(super) fn set_runs(workspace: &mut Workspace, id: &str, cloud: bool, cx: &mut Context<Workspace>) {
-        if workspace.groups.groups.set_runs_here(id, !cloud) {
+    /// New sessions of Gateway project `id` run at `at`: the cloud, here or a server.
+    pub(super) fn set_runs(workspace: &mut Workspace, id: &str, at: RunAt, cx: &mut Context<Workspace>) {
+        if workspace.groups.groups.set_run_at(id, at) {
             workspace.save_groups();
         }
         cx.notify();
-    }
-
-    pub(super) fn set_pinned(
-        workspace: &mut Workspace,
-        row: &str,
-        gateway: Option<&str>,
-        pinned: bool,
-        cx: &mut Context<Workspace>,
-    ) {
-        match gateway {
-            Some(id) => workspace.pin_gateway_project(id, pinned, cx),
-            None => workspace.update_project(row.to_string(), Some(pinned), None, cx),
-        }
     }
 
     /// Show the folder in the system's file manager.
@@ -285,7 +339,7 @@ impl Here {
         let name = mode.name_of(&project);
         let here = Here::of(workspace, row, Some(id), cx);
         match here.folder {
-            None => super::project_clone_here::CloneHere::open(workspace, &project, name, window, cx),
+            None => super::project_clone_here::CloneHere::open(workspace, &project, name, false, None, window, cx),
             Some(folder) => {
                 let missing: Vec<String> = here
                     .repos
@@ -297,6 +351,19 @@ impl Here {
                     workspace, &project, name, folder, &missing, window, cx,
                 );
             }
+        }
+    }
+
+    /// Open, on the minimized set-up's row: the dialog comes back, as from its sidebar chip.
+    pub(super) fn open_set_up(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        super::project_clone_here::CloneHere::chip_clicked(workspace, window, cx);
+    }
+
+    /// Cancel, on the minimized set-up's row: the same as the dialog's. Nothing more is cloned, a running setup
+    /// finishes in its folder, and the two choices come back. No confirm: Set up starts it again.
+    pub(super) fn cancel_set_up(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        if let Some(here) = workspace.groups.clone_here.as_ref() {
+            here.dialog.clone().update(cx, |dialog, cx| dialog.cancel(cx));
         }
     }
 }

@@ -2,6 +2,8 @@
 //! activity (the display, and later power rules such as battery), how long one piece of work may hold it, and which
 //! activities count, and Remote control's own rule. Below them, what holds the computer now, with Let it sleep. The worker applies each saved change
 //! at once (`nexus_desktop_keep_awake::configure`, through `DeviceCtx::settings_saved`).
+//!
+//! This computer only. The cloud machines' rules are a tab of Settings › Cloud machines (`keep_awake_cloud.rs`).
 
 use std::time::Duration;
 
@@ -359,6 +361,13 @@ impl KeepAwakePage {
 impl Render for KeepAwakePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = palette(cx);
+        self.computer(palette, cx)
+    }
+}
+
+impl KeepAwakePage {
+    /// This computer's rules.
+    fn computer(&mut self, palette: Palette, cx: &mut Context<Self>) -> Div {
         let options = self.settings.keep_awake_options();
         let master = self.settings.keeps_awake();
         let locked = self.locked();

@@ -425,6 +425,7 @@ impl Driver {
                 raw: json!("acceptForSession"),
             }],
             parent: None,
+            feature: None,
         }));
         out
     }
@@ -454,7 +455,7 @@ impl Protocol for Driver {
         vec![Driver::approvals(self.mode)]
     }
 
-    fn say(&mut self, say: Say) -> Vec<Out> {
+    fn say_with_seq(&mut self, say: Say, _seq: Option<i64>) -> Vec<Out> {
         let refuse = |request: String, what: &str| {
             vec![Out::Answered {
                 request_id: request,
@@ -467,9 +468,9 @@ impl Protocol for Driver {
                 text,
                 images,
                 person,
-                mcp_setup,
+                setup_authority,
             } if self.running => {
-                let queued = crate::driver::QueuedTurn::steer(person, &text, mcp_setup);
+                let queued = crate::driver::QueuedTurn::steer(person, &text, setup_authority);
                 self.waiting.push((text, images));
                 vec![Out::TurnQueued(queued)]
             }
@@ -547,7 +548,7 @@ impl Protocol for Driver {
                 }];
                 for note in event.get("notes").and_then(Value::as_array).into_iter().flatten() {
                     if let Some(text) = note.as_str() {
-                        out.push(Out::Event(WbEvent::Notice { text: text.to_string() }));
+                        out.push(Out::Event(WbEvent::notice(text.to_string())));
                     }
                 }
                 out
@@ -608,6 +609,7 @@ impl Protocol for Driver {
             "error" => vec![Out::Event(WbEvent::Error {
                 text: text("message"),
                 detail: None,
+                code: None,
             })],
             _ => Vec::new(),
         }
@@ -630,6 +632,7 @@ mod tests {
             cwd: "/tmp",
             rewind: None,
             rewind_required: false,
+            on_subscription: false,
             instructions: None,
             prompt: None,
             name: None,
@@ -792,7 +795,7 @@ mod tests {
             text: text.into(),
             images: Vec::new(),
             person,
-            mcp_setup: None,
+            setup_authority: None,
         };
         assert_eq!(
             nexus.say(steer("a notice", false)),
@@ -808,7 +811,7 @@ mod tests {
     fn mcp_tools_show_by_their_own_names_and_ask_for_this_tool() {
         let mut nexus = Driver::new(&start(false));
         let ready = nexus.read(r#"{"type":"ready","notes":["The MCP server gone did not start: no such file"]}"#);
-        assert!(matches!(&ready[1], Out::Event(WbEvent::Notice { text }) if text.contains("gone")));
+        assert!(matches!(&ready[1], Out::Event(WbEvent::Notice { text, .. }) if text.contains("gone")));
         let ask = nexus.read(
             r#"{"type":"approve","turn":1,"ask":{"kind":"tool","name":"mcp__nexus_app__start_session","input":{"agent":"nexus"}}}"#,
         );

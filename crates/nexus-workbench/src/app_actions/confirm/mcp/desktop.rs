@@ -1,6 +1,7 @@
 //! The Desktop-owned action route. The app may supply a settings writer, and only
 //! the displayed Desktop card receives a consent capability.
 
+use nexus_task::SpawnBoxed;
 use std::sync::Arc;
 use tokio::time::Instant;
 
@@ -11,7 +12,10 @@ use super::person::{Answer, Decision, Outcome};
 use super::{
     Access, Approved, Binding, Definition, Endpoint, Error, Labels, Owner, Proposer, Requests, Timeout, change_context,
 };
-use crate::app_actions::ActionRequest;
+use crate::app_actions::{
+    ActionRequest,
+    setup_rights::{self, Origin},
+};
 use crate::event::PermissionMode;
 use crate::{Workbench, orchestra};
 
@@ -89,56 +93,10 @@ pub(crate) fn outside() -> Value {
     Status::Unavailable.response(None)
 }
 
-tokio::task_local! {
-    static DESKTOP_INPUT: Option<String>;
-}
-
-/// Scope an in-process interaction from the Desktop Code composer. Wire handlers
-/// and service routes never enter this scope.
-pub async fn with_desktop_input<T>(authority: Option<String>, input: impl Future<Output = T>) -> T {
-    DESKTOP_INPUT.scope(authority, input).await
-}
-
-pub(crate) fn direct_input() -> Option<String> {
-    DESKTOP_INPUT.try_with(Clone::clone).ok().flatten()
-}
-
-pub(crate) struct Origin {
-    turn: String,
-    authority: String,
-}
-
-impl Origin {
-    fn matches(&self, state: &crate::LiveState, run: &str) -> bool {
-        !state.unreserved_steers.crossed_result
-            && state.grant.as_ref().is_some_and(|grant| grant.agent_id == run)
-            && state.turns.front().is_some_and(|turn| {
-                turn.phase == crate::TurnPhase::Active
-                    && turn.id == self.turn
-                    && turn.mcp_setup.as_deref() == Some(self.authority.as_str())
-            })
-    }
-}
-
 pub(crate) fn origin(wb: &Workbench, caller: &str, grant: &orchestra::Grant) -> Option<Origin> {
     let store = wb.inner.host.mcp_setup()?;
-    let session = Session {
-        wb,
-        caller,
-        run: &grant.agent_id,
-        store,
-    };
-    let record = session.record().ok()?;
-    if !session.store.writable() || wb.mode_in_force(&record) == PermissionMode::Plan {
-        return None;
-    }
-    let live = wb.live(caller)?;
-    let state = live.state();
-    let origin = Origin {
-        turn: state.turns.front()?.id.clone(),
-        authority: session.store.authority().to_owned(),
-    };
-    origin.matches(&state, &grant.agent_id).then_some(origin)
+    let origin = setup_rights::origin(wb, caller, &grant.agent_id)?;
+    (store.writable() && store.is_current(origin.authority().as_str(), origin.scope())).then_some(origin)
 }
 
 pub(crate) fn available(wb: &Workbench, caller: &str, grant: &orchestra::Grant) -> bool {
@@ -192,15 +150,8 @@ struct Session<'a> {
 
 impl Session<'_> {
     fn bound_record(&self) -> Result<crate::store::ThreadRecord, Error> {
-        let record = self.wb.record(self.caller).map_err(|_| Error::Unavailable)?;
-        let current = self.wb.live(self.caller).and_then(|live| live.state().grant.clone());
-        if current.is_none_or(|grant| {
-            grant.agent_id != self.run || grant.choice_identity != self.wb.inner.host.session_choice_identity()
-        }) || !self.store.is_current(self.store.authority(), &record.scope)
-            || record.summary.parent_thread_id.is_some()
-            || record.summary.side_chat
-            || record.summary.archived
-        {
+        let record = setup_rights::bound_record(self.wb, self.caller, self.run).ok_or(Error::Unavailable)?;
+        if !self.store.is_current(self.store.authority(), &record.scope) {
             return Err(Error::Unavailable);
         }
         Ok(record)
@@ -215,25 +166,25 @@ impl Session<'_> {
     }
 
     fn origin_run(&self, origin: &Origin) -> Result<Arc<crate::Live>, Error> {
-        if origin.authority != self.store.authority() {
+        if origin.authority().as_str() != self.store.authority() {
             return Err(Error::Unavailable);
         }
         self.wb.live(self.caller).ok_or(Error::Unavailable)
     }
 
     fn origin_is_current(&self, origin: &Origin, state: &crate::LiveState, binding: &Binding) -> bool {
-        origin.matches(state, self.run)
+        origin.matches(state)
             && self.store.is_current(&binding.account, &binding.scope)
-            && self.wb.in_scope(&binding.scope)
+            && self.wb.in_org(&binding.scope)
     }
 
     fn context_for(&self, target: Target) -> Result<(Access, Binding), Error> {
         let record = self.record()?;
-        if record.scope != target.scope || target.account != self.store.authority() {
+        if record.scope.scope() != target.scope || target.account != self.store.authority() {
             return Err(Error::Unavailable);
         }
         Ok((
-            Access::Session(self.wb.mode_in_force(&record)),
+            Access::Session(setup_rights::mode(self.wb, &record).ok_or(Error::Unavailable)?),
             Binding {
                 caller: self.caller.into(),
                 run: self.run.into(),
@@ -269,6 +220,9 @@ impl Session<'_> {
         let live = self.origin_run(origin)?;
         let now = Instant::now();
         let prepared = super::Pending::prepare(self, Definition { name, endpoint }, now)?;
+        if origin.current_authority(self.wb, self.caller).is_none() {
+            return Err(Error::Unavailable);
+        }
         let timeout = {
             let state = live.state();
             if !self.origin_is_current(origin, &state, &prepared.binding) {
@@ -278,13 +232,14 @@ impl Session<'_> {
         };
         let answer = Status::Pending.response(Some(&timeout.id));
         let wb = Arc::downgrade(&self.wb.inner);
-        runtime.spawn(async move {
+        runtime.spawn_boxed(async move {
             tokio::time::sleep_until(timeout.deadline).await;
             if let Some(inner) = wb.upgrade() {
                 Workbench { inner }.expire_mcp_setup(&timeout);
             }
         });
         self.wb.emit_summary(self.caller);
+        self.wb.child_moved(self.caller);
         Ok(answer)
     }
 
@@ -435,6 +390,7 @@ impl Workbench {
         let status = Status::from_outcome(&outcome);
         let answer = status.response(Some(&id));
         self.tell_mcp_caller(&binding, &id, &answer);
+        self.child_moved(&binding.caller);
         match status {
             Status::Applied | Status::Declined => Ok(answer),
             _ => Err(status.message().into()),
@@ -449,6 +405,7 @@ impl Workbench {
                 &timeout.id,
                 &Status::Expired.response(Some(&timeout.id)),
             );
+            self.child_moved(&timeout.binding.caller);
         }
     }
 
@@ -470,7 +427,7 @@ impl Workbench {
         let current = |state: &crate::LiveState| {
             state.grant.as_ref().is_some_and(|grant| {
                 grant.agent_id == binding.run && grant.choice_identity == self.inner.host.session_choice_identity()
-            }) && self.in_scope(&binding.scope)
+            }) && self.in_org(&binding.scope)
                 && owner.store.is_current(&binding.account, &binding.scope)
         };
         let text = format!("The answer to your app action request {id}: {answer}");
@@ -478,7 +435,7 @@ impl Workbench {
             text: text.clone(),
             images: vec![],
             person: false,
-            mcp_setup: None,
+            setup_authority: None,
         };
         let sent = self.begin_turn_if(
             caller,
@@ -488,12 +445,12 @@ impl Workbench {
             None,
             false,
             current,
-            crate::steered_notices::TurnCause::Notice(crate::steered_notices::NoticeKind::Other),
+            crate::steered_notices::TurnCause::Notice(crate::steered_notices::NoticeKind::Other, None),
         );
         // If the turn cannot take a steer, record it there once for the person.
         // An error can follow admission and logging, so never replay that send.
         if matches!(sent, Ok(false)) && current(&live.state()) {
-            let _ = self.append_from(caller, &live, crate::event::WbEvent::Notice { text });
+            let _ = self.append_from(caller, &live, crate::event::WbEvent::notice(text));
         }
     }
 }
@@ -597,3 +554,7 @@ impl Requests {
         });
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "desktop_tests.rs"]
+mod tests;

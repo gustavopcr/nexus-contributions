@@ -1,7 +1,9 @@
-//! GPUI's HTTP client, so `img(url)` loads a remote image (the organization's logo, and images in Markdown). GPUI
-//! starts with a client that fails every request. This one sends through reqwest on a tokio runtime of its own, as
+//! GPUI's HTTP client, so `img(url)` loads a remote image: the organization's logo and its channels' emoji. An address
+//! from Markdown never comes here (`remote_picture.rs` in `nexus-desktop-ui`). GPUI starts with a client that fails
+//! every request. This one sends through reqwest on a tokio runtime of its own, as
 //! `gateway.rs` does: GPUI runs its own executor, and reqwest needs tokio.
 
+use nexus_task::SpawnBoxed;
 use std::sync::Arc;
 
 use futures::AsyncReadExt;
@@ -49,7 +51,7 @@ impl HttpClient for Http {
         let client = self.client.clone();
         let (sender, receiver) = oneshot::channel();
         let (parts, mut body) = request.into_parts();
-        self.runtime.spawn(async move {
+        self.runtime.spawn_boxed(async move {
             let result = async {
                 let mut bytes = Vec::new();
                 body.read_to_end(&mut bytes).await?;

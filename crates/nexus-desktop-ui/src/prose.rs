@@ -19,6 +19,12 @@ pub fn prose(view: TextView, palette: Palette) -> TextView {
 
 /// [`prose`], with Run on a shell block that `run` runs (a Code session's answers).
 pub fn prose_running(view: TextView, palette: Palette, run: Option<RunCommand>) -> TextView {
+    prose_without_actions(view, palette)
+        .code_block_actions(move |block, _, _| code_block::actions(block, palette, run.as_ref()))
+}
+
+/// The same styles without clipboard or command actions on fenced code.
+pub fn prose_without_actions(view: TextView, palette: Palette) -> TextView {
     let inline = StyleRefinement::default()
         .px(px(5.))
         .py(px(1.))
@@ -52,18 +58,26 @@ pub fn prose_running(view: TextView, palette: Palette, run: Option<RunCommand>) 
         .max_w_full()
         .inline_code_style(inline)
         .style(style)
-        .code_block_actions(move |block, _, _| code_block::actions(block, palette, run.as_ref()))
 }
 
 #[cfg(test)]
 mod prose_tests {
     use gpui_kit::component::text::{TextView, TextViewState};
     use gpui_kit::{
-        AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, TestAppContext,
-        Window, WindowAppearance, div, px,
+        AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, TextStyle, Window, WindowAppearance, div, px,
     };
 
     use crate::palette::{Palette, ThemeChoice};
+
+    /// Every bold range of an answer gets its weight here (`vendor/README.md`, `gpui/src/style.rs`).
+    #[test]
+    fn bold_in_an_answer_is_semibold() {
+        let bold = TextStyle::default().highlight(FontWeight::BOLD);
+        assert_eq!(bold.font_weight, FontWeight::SEMIBOLD);
+        let medium = TextStyle::default().highlight(FontWeight::MEDIUM);
+        assert_eq!(medium.font_weight, FontWeight::MEDIUM);
+    }
 
     struct Response {
         text: Entity<TextViewState>,

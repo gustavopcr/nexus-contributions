@@ -34,7 +34,7 @@ export interface StoredProjectDefaults {
   /** Where `start_session` with `location: "auto"` runs a subsession. Absent: this computer. */
   runsOn?: "local" | "cloud";
 }
-/** What a project's own Claude settings would turn on (`.claude/settings*.json`, `.mcp.json`, and the skills, subagents and commands under `.claude`), or its OpenCode config (`opencode.json(c)`, `.opencode/`). */
+/** What a project's settings would turn on for an agent. */
 export interface ClaudeSettingsFound {
   hooks: number;
   allowed: number;
@@ -47,15 +47,17 @@ export interface ClaudeSettingsFound {
 }
 /** Whether a project's agents share notes with the person's other projects. */
 export type MemorySharing = "shared" | "repository" | "off";
-/** A project's answer about its own Claude settings and OpenCode config. `trusted` null: never asked. */
+/** A project's answer about its own agent settings. Null means the person has never been asked. */
 export interface ClaudeTrust {
   trusted: boolean | null;
   found: ClaudeSettingsFound;
   /** What the project's OpenCode config would turn on. Absent from an older runner. */
   opencode?: ClaudeSettingsFound;
+  /** Hooks and MCP servers Muse Code would load. Absent when the runner does not support Muse Code. */
+  muse?: ClaudeSettingsFound;
 }
 /** The agent's reasoning effort on each turn. */
-export type Effort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type Effort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 
 /**
  * How model calls are paid: through Nexus Gateway (the default), or the person's own Claude subscription. The core
@@ -87,6 +89,12 @@ export interface LimitStop {
   /** When the limit resets, epoch ms. Null: the agent did not say, or another Claude account has room (Continue now moves there). */
   resetsAt: number | null;
   scheduled: boolean;
+}
+
+/** A folder the person took out of a Gateway project, at its revision in the desktop's groups file. */
+export interface LinkDrop {
+  localProjectId: string;
+  rev: number;
 }
 
 /** A Gateway project's repository in a local project (project_links.rs): where its sessions show in the sidebar. */
@@ -156,6 +164,11 @@ export interface ScheduleInput {
   via: Via;
   /** Each run in a new worktree of its own. Default: true. */
   worktree?: boolean;
+  /**
+   * In a project that is a folder of repositories, the one each run's worktree comes from: its folder name. Null or
+   * blank: none, and each run starts in the project's folder instead.
+   */
+  repo?: string | null;
   when: ScheduleWhen;
   /** Default: true. */
   enabled?: boolean;
@@ -163,7 +176,14 @@ export interface ScheduleInput {
   maxRunsPerDay?: number | null;
   /** A run Nexus missed (closed, asleep) runs once when it is back; false skips it. Default: true. */
   catchUp?: boolean;
+  /** A timed run while the last run still works: skipped, one queued, or started beside it. Default: "skip" for a
+   * new schedule. */
+  overlap?: ScheduleOverlap;
+  /** 1 to 1440: a run still working this many minutes after it started is stopped and failed. Default: no limit. */
+  timeoutMinutes?: number | null;
 }
+
+export type ScheduleOverlap = "skip" | "queue" | "allow";
 
 /** One run of a schedule, newest first in its `runs`: the session it started, or why it did not. */
 export interface ScheduleRun {
@@ -190,6 +210,8 @@ export interface Schedule {
   effort: Effort | null;
   via: Via;
   worktree: boolean;
+  /** The repository each run's worktree comes from, in a project that is a folder of repositories. */
+  repo?: string;
   when: ScheduleWhen;
   enabled: boolean;
   maxRunsPerDay: number;
@@ -206,6 +228,42 @@ export interface Schedule {
   webhook: boolean;
   /** The webhook's address while its listener runs. */
   webhookUrl?: string;
+  /** When the person last turned it on: in Settings, or with Turn on on an agent's card (`session`). Absent: never. */
+  turnedOn?: { at: number; from: "settings" | "card"; session?: string };
+  /** Absent in a row saved before it existed, which reads as "allow". */
+  overlap: ScheduleOverlap;
+  /** Absent: no time limit. */
+  timeoutMinutes?: number;
+  /** The one run `queue` holds until the last run ends, and the app process that held it. */
+  queued?: { slot: number; boot: string };
+  /** The runs it started whose first turn has not ended. Absent: none. */
+  active?: { threadId: string; at: number }[];
+  /** When it last notified the person of a run that did not run as expected. */
+  alertedAt?: number;
+}
+
+/**
+ * A schedule as its approval card shows it (`request_schedule_enable`): the whole schedule, and its first run once it
+ * is on. `nextRun` is that run in the time zone the schedule runs in.
+ */
+export interface ScheduleCard {
+  scheduleId: string;
+  title: string;
+  prompt: string;
+  agent: Agent;
+  via: Via;
+  model: string | null;
+  permissionMode: PermissionMode;
+  worktree: boolean;
+  repo?: string;
+  when: ScheduleWhen;
+  nextRunAt: number | null;
+  nextRun: string | null;
+  maxRunsPerDay: number;
+  catchUp: boolean;
+  webhook: boolean;
+  overlap: ScheduleOverlap;
+  timeoutMinutes: number | null;
 }
 
 /** A webhook's address and token, shown once when it is turned on or its token replaced. */
@@ -264,6 +322,30 @@ export interface CloudSetup {
    * branch). Empty when idle. An older host leaves it out.
    */
   repos?: CloudSetupRepo[];
+  /** The start's steps with their times. Null when the machine recorded none; an older host leaves it out. */
+  start?: CloudStartSteps | null;
+  /** The setup script still runs while `state` is `ready`: a session may start. An older host leaves it out. */
+  setupRuns?: boolean;
+}
+
+/**
+ * What a cloud machine does between its boot and its session's first turn, in order. `version` is 1; an app that does not
+ * know the version shows no steps. Times are Unix milliseconds on the machine's clock, and `now` is that clock.
+ */
+export interface CloudStartSteps {
+  version: number;
+  now: number;
+  steps: CloudStartStep[];
+}
+
+/** One step. `finishedAt` is null while it runs: only the last step can. */
+export interface CloudStartStep {
+  /** `code`, `setup` or `agent`. */
+  id: string;
+  /** `getting_code`, `running_setup` or `starting_agent`. */
+  label: string;
+  startedAt: number;
+  finishedAt: number | null;
 }
 
 /** One repository a cloud machine's setup checks out: `owner/name`, its folder's name and its base branch. */
@@ -291,6 +373,8 @@ export interface Worktree {
   pullRequest: string | null;
   /** Every pull request the session opened, oldest first; absent when it has none, or from an older core. */
   pullRequests?: string[];
+  /** Those of `pullRequests` its agent's `gh pr create` opened: the session owns them. Absent when none. */
+  createdPullRequests?: string[];
   /** Someone else's pull request, checked out to review: never pushed, no pull request opened from it. */
   review?: { number: number; url: string } | null;
   /** A subsession's: what its branch changed against `base` when its last turn ended. Absent until measured. */
@@ -360,12 +444,13 @@ export type SourceHost = "github" | "gitlab";
 /** An open pull request of a project's repository, as the GitHub CLI lists it (or a GitLab merge request, as `glab` does). */
 /**
  * Why a live session stays loaded (`idle_hold::Hold`): a turn runs, a wake-up may come, work it left keeps it for the
- * longer time, or nothing does. `stopsInMs`: until the idle stop ends it.
+ * longer time, or nothing does. `stopsInMs`: until the idle stop ends it. A `keeps` hold with a watched command says
+ * null: it lasts while the command runs.
  */
 export type IdleHold =
   | { kind: "working" }
   | { kind: "waking" }
-  | { kind: "keeps"; commands: number; crew: boolean; watched: boolean; stopsInMs: number }
+  | { kind: "keeps"; commands: number; crew: boolean; watched: boolean; stopsInMs: number | null }
   | { kind: "idle"; stopsInMs: number };
 
 /** A worktree as Settings › Worktrees lists it (`cleanup::Listed`): a session's, or one no session names. */
@@ -784,12 +869,16 @@ export interface ThreadSummary {
   /** It is at the deepest level linked sessions go: its agent gets no tools, and its orchestration can't be turned on. Never stored. */
   atDepthLimit?: boolean;
 }
-/** A Confirm-tier app action an agent asked to run, such as `session.delete`: its card asks `question`. */
+/**
+ * A Confirm-tier app action an agent asked to run, such as `session.delete`: its card asks `question`. With action
+ * `schedule.enable`, the card asks to turn `schedule` on.
+ */
 export interface AppActionRequest {
   id: string;
   action: string;
   question: string;
   detail: string;
+  schedule?: ScheduleCard;
 }
 export type SessionStartPreference = "ask" | "new" | "here";
 /** Where a subsession runs: this computer, the cloud, or where the agent asks. */
@@ -887,6 +976,7 @@ export interface SessionConnection {
   version: string | null;
   effort: string | null;
   permissions: string | null;
+  modelEfforts?: { model: string; levels: Effort[] };
   attribution: SessionAttribution;
   selectedAccount: string | null;
   account: RuntimeAccount | null;
@@ -1070,6 +1160,8 @@ export type WbEvent =
       suggestions: PermissionSuggestion[];
       /** The sub-agent that asks: its Agent call's id, or its task id when its call is not known. Absent: the session's own agent, or not said. */
       parent?: string | null;
+      /** A tool that waits for an app with this feature: only that app answers it, and anyone else can only say no. */
+      feature?: string | null;
     }
   /** `expired`: the agent stopped before the person answered. */
   | { kind: "approvalResolved"; requestId: string; decision: Decision | "expired"; message: string | null }
@@ -1149,15 +1241,26 @@ export type WbEvent =
    * Codex `userMessage` item). A message without one was not confirmed: an older log, or one the agent never got.
    */
   | { kind: "read"; seq: number }
+  /** The agent was given the person's message `seq` (its `user` event), which waited behind another turn. */
+  | { kind: "queueDelivered"; seq: number }
+  /** The person's message `seq` (its `user` event) will not reach the agent: its run ended before it was given. */
+  | { kind: "queueDropped"; seq: number }
   /**
    * The files were put back as they were when the turn ending at event `turn` ended (`wb_revert_to_turn`); `files`
    * changed. The turns between it and this event are reverted: the agent no longer has them, and they can't be reverted to.
    */
   | { kind: "revert"; turn: number; files: number }
-  /** Start again before this user message, preserving the files and the dimmed history. */
-  | { kind: "rewind"; before: number }
-  /** Something the app says about the session ("Stopped when Nexus quit", "Agent stopped after 30 idle minutes"). */
-  | { kind: "notice"; text: string }
+  /**
+   * Start again before this user message, preserving the dimmed history. `files`: how many went back too, as they were
+   * when the last turn before that message ended. Absent: they stayed as they were.
+   */
+  | { kind: "rewind"; before: number; files?: number }
+  /**
+   * Something the app says about the session ("Stopped when Nexus quit", "Agent stopped after 30 idle minutes").
+   * `noticeKind` says what it means: decide by it, never by `text`, which may change. Absent: it only says something,
+   * or an older core logged it.
+   */
+  | { kind: "notice"; text: string; noticeKind?: NoticeKind }
   | { kind: "agentSwitched"; from: Agent; to: Agent; text: string }
   /** A voice call held in the session ended: its end-of-call card. Nexus writes it; no agent reads it. */
   | ({ kind: "voiceCall" } & VoiceCall)
@@ -1165,7 +1268,44 @@ export type WbEvent =
   | ({ kind: "receipt" } & Receipt)
   /** The session's mode changed; it applies to this session alone. Label `mode` in your own words, or show `text`. */
   | { kind: "modeChanged"; agent: Agent; mode: PermissionMode; text: string }
-  | { kind: "error"; text: string; detail: string | null };
+  /** `code` says why, as a stable word: `agent_sandbox_unavailable`. Absent: `text` says it all. */
+  | { kind: "error"; text: string; detail: string | null; code?: string };
+
+/**
+ * What a `notice` means. A reader skips a `type` it does not know, and shows the notice's `text`.
+ * - `cut`: a stop of the host cut the turn: it died (`closed`), the app quit (`quit`), or the machine shut down.
+ * - `resumed`: Nexus resumed the turn by itself, after a restart of Nexus or of the machine, or after a crash.
+ * - `agentRestarted`, `backgroundEnded`: the agent's process ended, and its background work with it.
+ * - `signedOut`: the account the agent ran on was signed out. Only the person makes the session go on.
+ * - `claudeSandboxDisabled`: Desktop applies its own sandbox to Claude Code.
+ * - `moved`: the session moved into a new worktree. `spendStop`: the crew spend cap stopped an automatic turn.
+ * - `compacted`: the agent compacted its conversation. `omitted`: Gateway's history did not keep this event.
+ * - `watch`: a watched command ended. `delivered`: false when the agent was not told.
+ * - `appAction`: an agent ran an app action, or undid one with `app.undo`. `done` reads after a name ("archived 2
+ *   sessions"). `targets` carry the titles they had then. `undo` is the token `wb_app_action_undo` takes, and lasts
+ *   30 min from `atMs`. `undoes` names the token of the change this row undid.
+ */
+export type NoticeKind =
+  | { type: "cut"; by: "closed" | "quit" | "machineStop" }
+  | { type: "resumed"; after: "restart" | "machineRestart" | "crash" }
+  | { type: "agentRestarted" }
+  | { type: "signedOut" }
+  | { type: "backgroundEnded" }
+  | { type: "claudeSandboxDisabled" }
+  | { type: "moved" }
+  | { type: "spendStop" }
+  | { type: "compacted" }
+  | { type: "omitted" }
+  | { type: "watch"; id: string; name: string; end: "stopped" | "noCode" | { exited: number }; delivered: boolean }
+  | {
+      type: "appAction";
+      action: string;
+      done: string;
+      targets?: { id: string; title?: string }[];
+      undo?: string;
+      undoes?: string;
+      atMs: number;
+    };
 
 /** A session's voice call as its end-of-call card shows it. Times are ms since 1970. */
 export interface VoiceCall {
@@ -1256,7 +1396,11 @@ export interface SearchHit {
   snippet: string;
 }
 
-/** Streamed text of the assistant message `id` so far (`wb:delta`). Never stored: the `text` event with that id replaces it. */
+/**
+ * Streamed text of the assistant message `id` so far (`wb:delta`). The durable `text` event with that ID replaces it.
+ * A draft may end without a `text` event. An empty whole completion or a confirmed Send Now can withdraw it.
+ * A turn or task boundary can also retire it. A later durable `text` event with the same ID is authoritative.
+ */
 export interface Delta {
   threadId: string;
   id: string;
@@ -1265,7 +1409,10 @@ export interface Delta {
   parent?: string | null;
   /**
    * Absent: `text` is the whole text so far. A number: `text` follows that many UTF-16 units (a string's length) of
-   * the text before. The core sends the whole text first, and again after the log is read (`wb_thread_events`).
+   * the text before. An empty whole replacement withdraws the draft. An empty suffix leaves it unchanged.
+   * The core sends whole text first and after a log read (`wb_thread_events` or the latest `wb_thread_page`).
+   * After Desktop applies a log page, queued draft boundaries and retirements apply in producer order.
+   * On machine reconnect, Desktop restores drafts from active sessions after durable catch-up.
    */
   offset?: number;
 }
@@ -1337,7 +1484,8 @@ export interface Commands {
   wb_computer_request_get: { args: { computerId: string; requestId: string }; result: import("./remote-computers").ComputerReceipt };
   wb_local_history: { args: { cursor?: string; limit?: number }; result: import("./remote-computers").LocalHistoryPage };
   wb_synced_thread_page: { args: { threadId: string; before?: number; after?: number; limit?: number }; result: import("./remote-computers").SyncedPage };
-  wb_synced_command: { args: { threadId: string; requestId: string; action: import("@nexus/kit").CodeAction }; result: import("@nexus/kit").CodeCommand };
+  /** `computerId`: the computer the session runs on. With it, the command goes over the device link when that computer is on it. */
+  wb_synced_command: { args: { threadId: string; requestId: string; action: import("@nexus/kit").CodeAction; computerId?: string }; result: import("@nexus/kit").CodeCommand };
   wb_synced_command_get: { args: { threadId: string; requestId: string }; result: import("@nexus/kit").CodeCommand };
   wb_phone_invitation_begin: { args: Record<string, never>; result: import("@nexus/kit").PhoneInvitation };
   wb_phone_invitation_poll: { args: { inviteId: string }; result: { state: "waiting" | "approving" | "connected" | "expired" | "cancelled"; deviceId: string | null; name: string | null; code: string | null } };
@@ -1346,6 +1494,16 @@ export interface Commands {
   /** `reason`: why Remote control is unavailable, or can't take commands now. Absent when nothing stands in its way. */
   wb_code_control: { args: Record<string, never>; result: { available: boolean; enabled: boolean; reason?: string } };
   wb_code_control_set: { args: { enabled: boolean }; result: Commands["wb_code_control"]["result"] };
+  /** Whether phones on this computer's network reach it straight, without the relay. Off by default: the direct listener opens a port only while this and Remote control are on. */
+  wb_same_network_set: { args: { on: boolean }; result: Commands["wb_code_control"]["result"] };
+  /** The person's answer to "Enable Remote control on this computer?", kept on this computer. A yes needs `signedInAt` (Unix ms) within 18 hours and turns Remote control on. */
+  wb_remote_control_answer: { args: { accept: boolean; signedInAt?: number | null }; result: Commands["wb_code_control"]["result"] };
+  /** The person's answer, on this computer, about one of their devices: `allow` lets it control this computer, `decline` stops its request for a day, `remove` takes its control away. Gateway never sets this. */
+  wb_controller_answer: { args: { deviceId: string; answer: "allow" | "decline" | "remove" }; result: Commands["wb_code_control"]["result"] };
+  /** "Not now" on a phone's ask to turn Remote control on: that phone's asks show nothing for an hour. */
+  wb_remote_control_ask_dismiss: { args: { deviceId: string }; result: Commands["wb_code_control"]["result"] };
+  /** Before sign-out, while the token works: Gateway forgets this device's yes, and the answer here goes, so the next sign-in asks again. */
+  wb_remote_control_sign_out: { args: Record<string, never>; result: null };
   /** The device whose command this computer last ran in the session, in the last 10 minutes; null otherwise. `at`: Unix ms. */
   wb_control_recent: { args: { threadId: string }; result: { deviceId: string; name?: string; at: number } | null };
   /** The session's pull request: the watch's last read, or a read now (which starts a watch when it finds one open). */
@@ -1380,7 +1538,7 @@ export interface Commands {
   wb_pick_folder: { args: Record<string, never>; result: string | null };
   /**
    * Adds the folder at `path` as a project. `own` is set by the app's Add a project only, never by an agent's tool: a
-   * project never answered then starts trusted for its own Claude and OpenCode settings.
+   * project never answered then starts trusted for its own agent settings.
    */
   wb_project_add: { args: { path: string; own?: boolean }; result: Project };
   /**
@@ -1412,14 +1570,28 @@ export interface Commands {
    */
   wb_project_update: { args: { projectId: string; pinned?: boolean; archived?: boolean }; result: Project };
   wb_project_rename: { args: { projectId: string; name: string }; result: Project };
-  /** Replaces `gateway`'s automatic links; the person's own links stay, and a `manual` one given is saved. */
-  wb_project_links_set: { args: { gateway: string; links: ProjectLink[] }; result: null };
+  /**
+   * Replaces `gateway`'s automatic links; the person's own links stay, and a `manual` one given is saved.
+   * `token`: the window's, revoked with `wb_project_links_revoke` when it leaves the account; the write asks for it under
+   * the store's lock and writes nothing once it is revoked.
+   */
+  wb_project_links_set: {
+    args: { gateway: string; links: ProjectLink[]; drops?: LinkDrop[]; token?: string };
+    result: null;
+  };
+  /** The window behind `token` left the account: its write, if it has not run yet, writes nothing. */
+  wb_project_links_revoke: { args: { token: string }; result: null };
   /** The command run in each new worktree of the project before its first turn. Null: none. */
   wb_project_setup: { args: { projectId: string }; result: string | null };
   /** Sets it (trimmed; blank or null takes it away) and answers with what was saved. Applies to worktrees made from now on. */
   wb_project_setup_set: { args: { projectId: string; script: string | null }; result: string | null };
   /** Keeps how a Gateway project's folder setup last ran on this computer: once after its repos are cloned, and on Run again. */
   wb_folder_setup_run_set: { args: { folder: string; run: FolderRun }; result: null };
+  /**
+   * Runs a Gateway project's folder setup on this machine and keeps its run: the saved script of the project open on
+   * the folder, else the Nexus default. Null: nothing runs. Offered when the core's features have "folder-setup-run".
+   */
+  wb_folder_setup_run: { args: { folder: string }; result: FolderRun | null };
   /** The project's commands, in the person's order. Empty: none. */
   wb_project_scripts: { args: { projectId: string }; result: ProjectScript[] };
   /**
@@ -1433,7 +1605,7 @@ export interface Commands {
   wb_project_defaults_set: { args: { projectId: string; defaults: StoredProjectDefaults }; result: StoredProjectDefaults };
   /** The project's answer about its own Claude settings (null: never asked) and what they would turn on. */
   wb_project_claude_trust: { args: { projectId: string }; result: ClaudeTrust };
-  /** Keeps the answer. Untrusted, Claude and OpenCode sessions there load only the person's own settings. */
+  /** Keeps the answer. Until trusted, Claude, OpenCode and Muse Code load only the person's own settings. */
   wb_project_claude_trust_set: { args: { projectId: string; trusted: boolean }; result: ClaudeTrust };
   /** The project's Memory choice. "shared" is the default. "repository" keeps notes in this repository. "off" disables shared memory. */
   wb_project_memory_sharing: { args: { projectId: string }; result: MemorySharing };
@@ -1444,13 +1616,21 @@ export interface Commands {
   /** Adds a schedule (no `scheduleId`) or replaces one, and answers with what was saved. Refused with a reason Settings shows. */
   wb_schedule_save: { args: { scheduleId?: string | null; schedule: ScheduleInput }; result: Schedule };
   wb_schedule_delete: { args: { scheduleId: string }; result: null };
+  /** Turns it off, whatever its project's state, and answers with it. Only `enabled` changes; it never turns one on. */
+  wb_schedule_pause: { args: { scheduleId: string }; result: Schedule };
   /** Run now: its session starts at once, even while it is off, counted against its daily cap. */
   wb_schedule_run: { args: { scheduleId: string }; result: ThreadSummary };
   /** Turns its webhook on with a new token, shown only in this answer, or off (null). Refused where webhooks are not available (a remote host). */
   wb_schedule_webhook: { args: { scheduleId: string; on: boolean }; result: WebhookSecret | null };
   /** Stops the session's running setup script with what it started; its waiting messages then go on to the agent. Nothing when none runs. */
   wb_setup_stop: { args: { threadId: string }; result: null };
-  /** Fails, with nothing started, when `via` is `subscription` and the organization does not allow it. */
+  /**
+   * Fails, with nothing started, when `via` is `subscription` and the organization does not allow it.
+   *
+   * `wb_thread_create_once` takes the same arguments and answers the same `ThreadSummary`. It needs `requestId`: it
+   * fails without one, with nothing started. A retry with the same `requestId` answers the session the first call made.
+   * A session it creates also ends a cloud machine's setup wait.
+   */
   wb_thread_create: {
     args: {
       /**
@@ -1463,6 +1643,8 @@ export interface Commands {
       model: string | null;
       permissionMode: PermissionMode;
       effort: Effort | null;
+      /** Start in fast mode: only for a model with a fast speed. Absent: without it. Gateway sends it for bot runs. */
+      fast?: boolean;
       via: Via;
       /** Configured local provider instance on this computer. */
       provider?: string;
@@ -1477,6 +1659,15 @@ export interface Commands {
       worktree: { branch: string | null; base: string | null; review?: number; branchPrefix?: string } | null;
       /** Whether its agent may start subsessions; absent: the computer's switch, on by default. */
       orchestration?: boolean;
+      /**
+       * `"gateway"`: a bot's conversation that only Gateway's own stream changes. Needs `requestId`; other streams are
+       * refused with `gateway_owned:`. Absent: an ordinary session.
+       */
+      owner?: string;
+      /** With `owner`: the first message's id, carried as `inputId` on its `user` row and turn. */
+      messageId?: string;
+      /** With `owner` and `messageId`: the first input's turn token (`wb_turn_token`), kept in memory only. */
+      turnToken?: string;
       /** The session's unique name (ThreadSummary.name); absent or null: none. Refused when invalid or taken. */
       name?: string | null;
     };
@@ -1541,16 +1732,20 @@ export interface Commands {
    * Commits what changed (as `title`), pushes the branch, and opens its pull request with the GitHub CLI against the
    * worktree's base, or finds the open one (the push updated it). Fails while the agent is in a turn.
    */
-  wb_pull_request: { args: { threadId: string; title: string; body: string }; result: ThreadSummary };
+  wb_pull_request: { args: { threadId: string; title: string; body: string; files?: string[] | null }; result: ThreadSummary };
   /** `repo` (in every git command here): a repository inside the session's folder, by the name `GitState.repos` gave. */
   wb_git_state: { args: { threadId: string; repo?: string }; result: GitState };
-  /** Commits everything that changed as `message`, then pushes the branch when `push`; an empty message with `push` only pushes. Fails mid-turn. */
-  wb_commit: { args: { threadId: string; repo?: string; message: string; push: boolean }; result: GitState };
+  /**
+   * Commits everything that changed as `message`, then pushes the branch when `push`; an empty message with `push` only
+   * pushes. Fails mid-turn. `files` (here, in `wb_draft_context` and in `wb_pull_request`): only these, when the core's
+   * features have "commit-files"; an older core ignores it. For a pull request an empty list commits nothing.
+   */
+  wb_commit: { args: { threadId: string; repo?: string; message: string; push: boolean; files?: string[] | null }; result: GitState };
   /**
    * What "Write it" drafts from (`kind`): what isn't committed (a commit, in `repo` as `wb_commit` takes it), or the
    * session's worktree branch against its base (a pull request). Fails when there is nothing to describe.
    */
-  wb_draft_context: { args: { threadId: string; repo?: string; kind: DraftKind }; result: DraftContext };
+  wb_draft_context: { args: { threadId: string; repo?: string; kind: DraftKind; files?: string[] | null }; result: DraftContext };
   /**
    * The app's: one model call through Nexus Gateway with the person's token, drafting the text from `context`. `model`:
    * the session's on Gateway's route; null or `auto` lets Gateway pick (`nexus/auto`). Fails with Gateway's error.
@@ -1611,6 +1806,22 @@ export interface Commands {
   wb_pull_requests: { args: { projectId: string }; result: PullRequestInfo[] };
   /** What a new worktree in the project can start from: the default base (`origin/main`) first, then the checked-out branch, then the other branches, most recent first. */
   wb_worktree_bases: { args: { projectId: string }; result: string[] };
+  /**
+   * How a new session starts, with where each value came from and what the person may pick instead. It starts nothing.
+   * `intent`, `start` and `choices` are nexus-protocol's `StartIntent` and `ResolveSessionStartAnswer`. `person` is what
+   * the app keeps of their own: the last picks (the desktop's `newSession` settings), the place they keep for this
+   * project, and `cloud: false` when they can start no cloud machine now. A value asked for that cannot run is `refused`,
+   * and `param` names it.
+   */
+  wb_start_resolve: {
+    args: {
+      intent: { project: string; text: string } & Record<string, unknown>;
+      person?: { picks?: Record<string, unknown>; where?: { kind: string; machine?: string } | null; cloud?: boolean };
+    };
+    result:
+      | { start: Record<string, { value: unknown; from: string }>; choices: Record<string, unknown> }
+      | { refused: { type: string; code: string; message: string; param?: string } };
+  };
   wb_open_in: { args: { threadId: string; repo?: string; editor: string }; result: null };
   /**
    * Opens one file of the session in `editor` (an id from `wb_editors`), at `line` and `col` (1-based) when the editor
@@ -1646,6 +1857,8 @@ export interface Commands {
    * starting where no turn ran, so the turn in progress, its approvals and queued messages are all in it.
    */
   wb_thread_page: { args: { threadId: string; beforeSeq: number | null; limit: number | null }; result: EventsPage };
+  /** A result body's text is base64 UTF-8. Pass its 32-byte digest as expected to confirm a copy. */
+  wb_session_result_snapshot: { args: { threadId: string; childId: string; turnEndSeq: number; expected?: number[] }; result: { Ok: { body: { text: string; digest: number[] } } | "confirmed" } | { Err: "unavailable" | "denied" | "retryable" | "update_required" | "asleep" | "too_large" } };
   /**
    * The files of a session's folder, or a project's (a new session's), relative with "/", for the composer's @-mentions:
    * the tracked and untracked files less the ignored ones (outside a repository, a walk that skips hidden and build
@@ -1702,7 +1915,35 @@ export interface Commands {
    * waits for the turn instead, editable and cancellable, and its own turn starts (`turnStart`) when the one before
    * ends. If the agent stops before reaching it, a `notice` says so and the message has to be sent again.
    */
-  wb_send: { args: { threadId: string; text: string; images: WbImage[]; files?: SentFile[]; queued?: boolean }; result: null };
+  wb_send: {
+    args: {
+      threadId: string;
+      text: string;
+      images: WbImage[];
+      files?: SentFile[];
+      queued?: boolean;
+      /** The sender's id for this message: sent twice, it runs once. */
+      messageId?: string;
+      /** With `messageId`, in a session Gateway owns: its turn's token (`wb_turn_token`). */
+      turnToken?: string;
+    };
+    result: null;
+  };
+  /**
+   * What happened to the input Gateway sent with this message id, in a session Gateway owns. `unknown`: the core never
+   * logged it. With `cancelIfUnknown`, an unknown id is recorded as cancelled, so a later delivery of it is refused.
+   * A session Gateway does not own refuses the call.
+   */
+  wb_message_status: {
+    args: { threadId: string; messageId: string; cancelIfUnknown?: boolean };
+    result: {
+      state: "unknown" | "queued" | "accepted" | "ended" | "cancelled";
+      turnId?: string;
+      status?: string;
+      reason?: string;
+      cut?: boolean;
+    };
+  };
   /**
    * One piece (about 4 MB, `CHUNK_BYTES`) of a file attached in pieces. Pieces go in order, the first at `offset` 0. They are kept
    * in a temporary file; when all `size` bytes are there (and match `sha256`, the whole file's hash in hex, when given) the
@@ -1740,6 +1981,11 @@ export interface Commands {
     };
     result: null;
   };
+  /**
+   * The person closed a start card without an answer (×). The agent's waiting `start_session` call ends at once with
+   * an error, and no session starts. Refused once the request has an answer.
+   */
+  wb_session_start_dismiss: { args: { threadId: string; requestId: string }; result: null };
   /**
    * The person's Undo on an agent's app action (`wb:app_action`): replays the change's undo steps once. Refused when
    * the undo is gone (used, expired after 30 minutes, or Nexus restarted).
@@ -1782,8 +2028,26 @@ export interface Commands {
    */
   wb_queue_hold: { args: { threadId: string; seq: number; on: boolean }; result: null };
   wb_queue_steer: { args: { threadId: string; seq: number }; result: null };
-  /** Stops the current turn; the agent keeps the conversation. */
-  wb_interrupt: { args: { threadId: string }; result: null };
+  /**
+   * Stops the current turn; the agent keeps the conversation. With `messageId`, in a session Gateway owns: stops that
+   * input's turn only, and sets no halt. `interrupted`: its turn ran and stops. `not_started`: it never began, and a
+   * later delivery of it is refused. `ended`: its turn had already ended.
+   */
+  wb_interrupt: {
+    args: { threadId: string; messageId?: string };
+    result: null | { result: "interrupted" | "not_started" | "ended" };
+  };
+  /**
+   * Closes a session Gateway owns for good: every later send, its resume included, is refused with `fenced:`, its
+   * waiting inputs are cancelled, and its running turn stops. Fencing again changes nothing more.
+   */
+  wb_thread_fence: { args: { threadId: string }; result: null };
+  /**
+   * In a session Gateway owns: the token input `messageId`'s turn lends to its own tool calls' Gateway calls
+   * (`x-nexus-bot-turn`), in place of any it had: a renewal, or a resumed turn's after a host restart. Kept in memory
+   * only. The create's and `wb_send`'s `turnToken` give it with the input.
+   */
+  wb_turn_token: { args: { threadId: string; messageId: string; token: string }; result: null };
   /**
    * Stops one sub-agent or background command, when `ThreadSummary.capabilities.stop` lists its kind. Claude Code
    * also stops its foreground sub-agents and commands and lets its background sub-agents run on; Codex ends a child's
@@ -1806,6 +2070,20 @@ export interface Commands {
   wb_task_background: { args: { threadId: string; toolUseId: string }; result: { backgrounded: boolean } };
   /** A background command's latest output (at most its last 8 KiB), read now and never stored, when `capabilities.output` lists its kind. */
   wb_connection: { args: { threadId: string }; result: SessionConnection };
+  /**
+   * The Code composer's slash menu: the commands and skills the harness offers, read on the computer that runs it. A
+   * live session reports its own; a draft or stopped one is read by a probe that starts no turn. `commands: null`: the
+   * harness reported none. Offered when the core's features have "code-skills". `source: "mcp"` reads only the MCP
+   * prompts a live session reported, or the project's last saved list (`mcpSaved: true`), never a probe; offered when
+   * the features have "code-skills-mcp".
+   */
+  wb_code_skills: {
+    args: (
+      | { target: "project"; projectId: string; agent: Agent; via: Via }
+      | { target: "session"; threadId: string }
+    ) & { source?: "harness" | "mcp" };
+    result: { commands: string[] | null; skills: string[]; mcp?: string[]; mcpSaved?: boolean };
+  };
   wb_compact: { args: { threadId: string; instructions?: string }; result: null };
   wb_task_output: { args: { threadId: string; taskId: string }; result: TaskOutput };
   /**
@@ -1813,6 +2091,18 @@ export interface Commands {
    * agent", which also puts a notice in the log; the next message's new process reads MCP servers and skills again.
    */
   wb_stop: { args: { threadId: string; restart?: boolean }; result: null };
+  /**
+   * The person picked another plan login for the session. Its agent keeps the login it started on, so it stops once it is
+   * between turns, never during one. `active`: the next message runs on the new login. Otherwise the agent is at work and
+   * stops when that ends. `waitsFor` says at what: after a `turn`, the messages behind it go to the new agent; during
+   * `work` in the background, messages still run on the old login. `now` ends each agent on this machine's login at once,
+   * with its turn and that work. With `old` too, only those still on a login from before the last change: that login is
+   * gone, and the session left it before. A machine that Nexus did not mark for a plan login refuses it.
+   */
+  wb_login_changed: {
+    args: { threadId: string; now?: boolean; old?: boolean };
+    result: { active: boolean; waitsFor: "turn" | "work" | null };
+  };
   /** Stop the old agent and keep this thread and its files while preparing an approved provider handoff. */
   wb_thread_switch_agent: {
     args: {
@@ -1841,6 +2131,8 @@ export interface Commands {
       permissionMode?: PermissionMode;
       /** An effort level, or "" for the model's default (as `model`). */
       effort?: Effort | "";
+      /** Fast mode on or off: only for a model with a fast speed. Absent: left as it is. */
+      fast?: boolean;
       archived?: boolean;
       /** Whether its agent may start linked sessions. */
       orchestration?: boolean;
@@ -1921,6 +2213,18 @@ export interface Events {
   "wb:browser-requests": BrowserRequest[];
   /** An agent changed the app through an app action: one window shows `text`, with Undo when `undo` is given. */
   "wb:app_action": AppActionNotice;
+  /** A message to session `threadId` waits on `step` before it is logged. Told only when the wait happens. */
+  "wb:send_step": SendStep;
+}
+
+/** What a message on its way to a session waits on (`send_step.rs`). */
+export interface SendStep {
+  threadId: string;
+  step:
+    | { kind: "starting" }
+    | { kind: "plan_usage" }
+    | { kind: "stopping" }
+    | { kind: "subsessions"; count: number };
 }
 
 /** What an agent's app action did, naming its session: "“Clean up” archived 2 sessions." */
@@ -1964,4 +2268,5 @@ export const EFFORTS: { effort: Effort | null; label: string }[] = [
   { effort: "xhigh", label: "XHigh" },
   { effort: "max", label: "Max" },
   { effort: "ultra", label: "Ultra" },
+  { effort: "persistent", label: "Persistent" },
 ];

@@ -12,7 +12,9 @@
 //! start is confirmed with an error, and Gateway marks it failed.
 //!
 //! [`Workbench::local_children_once`] is one pass. The host runs it on Gateway's `session` event and on a slow poll.
-//! A Gateway that does not offer the queue route ([`Pass::NotOffered`]) is read again only every 5 minutes.
+//! A Gateway that does not offer the queue route ([`Pass::NotOffered`]) is read again only every 5 minutes. So is a
+//! computer Gateway does not list ([`Pass::Unlisted`]) while the live stream is closed: nothing can be queued for it,
+//! and it is read at once when the stream opens, as it does when phone access turns on.
 
 use futures::future::BoxFuture;
 use nexus_client::computers;
@@ -165,6 +167,8 @@ pub enum Pass {
     Offered,
     /// This Gateway does not offer the queue route (405, or 404 for no such route).
     NotOffered,
+    /// Gateway does not list this computer among the person's (404 `computer_not_found`).
+    Unlisted,
 }
 
 impl Pass {
@@ -173,8 +177,9 @@ impl Pass {
     pub fn wait(self, live: bool) -> std::time::Duration {
         match (self, live) {
             (Pass::NotOffered, _) => std::time::Duration::from_secs(300),
-            (Pass::Offered, true) => crate::session_sync::LIVE_BACKSTOP,
+            (Pass::Offered | Pass::Unlisted, true) => crate::session_sync::LIVE_BACKSTOP,
             (Pass::Offered, false) => std::time::Duration::from_secs(20),
+            (Pass::Unlisted, false) => std::time::Duration::from_secs(300),
         }
     }
 }
@@ -243,6 +248,7 @@ impl Workbench {
             Err(refusal) if nexus_client::error::not_offered(refusal.status, refusal.code.as_deref()) => {
                 return Pass::NotOffered;
             }
+            Err(refusal) if refusal.code.as_deref() == Some("computer_not_found") => return Pass::Unlisted,
             Err(refusal) => {
                 log(format_args!("the queue could not be read: {}", refusal.message));
                 return Pass::Offered;
@@ -251,7 +257,7 @@ impl Workbench {
         let mut tokens = std::collections::HashMap::new();
         let mut refused = std::collections::HashSet::new();
         for queued in queue {
-            if !self.in_scope(&scope) {
+            if !self.in_org(&scope) {
                 return Pass::Offered;
             }
             let id = queued.session.id.clone();
@@ -340,7 +346,7 @@ impl Workbench {
             Err(error) => return log(format_args!("the local children could not be read: {error}")),
         };
         for child in children {
-            if !self.in_scope(scope) {
+            if !self.in_org(scope) {
                 return;
             }
             if refused.contains(&child.session_id) {
@@ -359,7 +365,7 @@ impl Workbench {
                     }
                 },
             };
-            if !self.in_scope(scope) {
+            if !self.in_org(scope) {
                 return;
             }
             let seq = turn.seq;
@@ -384,7 +390,7 @@ impl Workbench {
     /// The newest finished turn of `thread` after event `after`, with no token yet.
     fn local_turn(&self, thread: &str, after: i64, scope: &str) -> Option<Turn> {
         let reader = self.reader();
-        if reader.thread(thread).ok()??.scope != scope {
+        if reader.thread(thread).ok()??.scope.scope() != scope {
             return None;
         }
         let ends = reader.last_turn_ends(thread).ok()?;
@@ -420,7 +426,7 @@ impl Workbench {
         let session = queued.session;
         let token = gateway.take(session.id.clone(), computer.to_string()).await?;
         if let Claim::Resume(agent, via, ref thread) = claim {
-            if !self.in_scope(scope) {
+            if !self.in_org(scope) {
                 return Ok(token);
             }
             self.store()
@@ -434,7 +440,7 @@ impl Workbench {
         let mut inputs = queued.inputs;
         inputs.sort_by_key(|input| input.seq);
         for input in inputs {
-            if !self.in_scope(scope) {
+            if !self.in_org(scope) {
                 break;
             }
             let text = input.text.as_deref();
@@ -445,8 +451,8 @@ impl Workbench {
                         .start_local_child(&session, computer, text, (agent, via))
                         .await
                         .map(Some),
-                    InputKind::Message => self.message_local_child(&session.id, text).await.map(|()| None),
-                    InputKind::Stop => self.stop_local_child(&session.id).map(|()| None),
+                    InputKind::Message => self.message_local_child(&session, text).await.map(|()| None),
+                    InputKind::Stop => self.stop_local_child(&session).map(|()| None),
                 },
             };
             let (thread_id, error) = match outcome {
@@ -472,15 +478,21 @@ impl Workbench {
     }
 
     /// A message from the child's parent: the next turn of its thread.
-    async fn message_local_child(&self, session: &str, text: Option<&str>) -> Result<(), String> {
-        let thread = self.local_child_thread(session)?;
+    async fn message_local_child(&self, session: &LocalSession, text: Option<&str>) -> Result<(), String> {
+        let thread = self.local_child_thread(&session.id)?;
+        self.check_local_child_origin(session, self.record(&thread)?.summary.agent)?;
         let text = text.map(str::trim).filter(|text| !text.is_empty()).ok_or(NO_TEXT)?;
+        // The parent's message, sent on the person's path: a dormant child takes it only once brought back (`snooze.rs`).
+        if let Some(refusal) = crate::snooze::dormant_refusal(&self.record(&thread)?.summary) {
+            return Err(refusal.into());
+        }
         self.send(&thread, text).await
     }
 
     /// The parent's stop: the child's agent stops, as the person's Stop does.
-    fn stop_local_child(&self, session: &str) -> Result<(), String> {
-        let thread = self.local_child_thread(session)?;
+    fn stop_local_child(&self, session: &LocalSession) -> Result<(), String> {
+        let thread = self.local_child_thread(&session.id)?;
+        self.check_local_child_origin(session, self.record(&thread)?.summary.agent)?;
         self.stop(&thread)
     }
 
@@ -496,6 +508,7 @@ impl Workbench {
         if !runs_here(session, computer) {
             return Err(NOT_MINE.into());
         }
+        self.check_local_child_origin(session, agent)?;
         let prompt = prompt.map(str::trim).filter(|text| !text.is_empty()).ok_or(NO_PROMPT)?;
         let repo = session.repo.as_deref().map(str::to_lowercase);
         let project = self
@@ -524,12 +537,45 @@ impl Workbench {
             parent: self.parent_link(session),
             orchestration: false,
             name: None,
+            fast: false,
         };
         let summary = self.create_thread_once(new, &thread_request_id(&session.id)).await?;
         if let Err(error) = self.store().set_local_child(&session.id, &summary.id) {
             log(format_args!("a local child's thread was not recorded: {error}"));
         }
         Ok(summary.id)
+    }
+
+    fn check_local_child_origin(&self, session: &LocalSession, target: SessionAgent) -> Result<(), String> {
+        if target != SessionAgent::Nexus || !crate::agent_sandbox::installed() {
+            return Ok(());
+        }
+        let started_by = session
+            .started_by
+            .as_ref()
+            .filter(|from| from.kind == "session")
+            .map(|from| from.id.as_str());
+        for id in [
+            session.parent_session_id.as_deref(),
+            session.root_session_id.as_deref(),
+            started_by,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let local = self.store().thread_of_local_child(id)?;
+            let origin = self.reader().cloud_parent_thread(id)?;
+            for thread in [local, origin].into_iter().flatten() {
+                if let Some(record) = self
+                    .reader()
+                    .thread(&thread)?
+                    .filter(|record| self.in_scope(&record.scope))
+                {
+                    self.allow_nexus(&record, target).map_err(|error| error.message)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The link to the session that started `session`, when this computer runs that session as a local child. Another

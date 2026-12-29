@@ -25,12 +25,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
-use nexus_workbench::crew_fold::{AgentNode, AgentStatus};
+use nexus_workbench::crew_fold::{AgentNode, AgentStatus, answers_in_place};
 use nexus_workbench::event::{Decision, StoredEvent};
 use nexus_workbench::session_results::{ReadResult, session_results};
 use serde_json::json;
 
-use super::code_dock::{PLAN_TOOL, QUESTION_TOOL};
 use super::{View, Workspace};
 use crate::code::Status;
 use rules::{CardState, Changes, Reach};
@@ -89,6 +88,7 @@ fn card(ws: &Workspace, cards: &Cards, child: &str, now: i64) -> Card {
         branch: branch.is_some() && !session.is_some_and(|session| session.review),
     };
     let (created, updated) = session.map_or((0, 0), |session| (session.created_at, session.updated_at));
+    let place = rules::place(cards.cloud.contains(child), session.is_some() || result.is_some());
     Card {
         title: session
             .map(|session| session.title.clone())
@@ -102,16 +102,20 @@ fn card(ws: &Workspace, cards: &Cards, child: &str, now: i64) -> Card {
             .and_then(|session| session.model.as_deref())
             .map(crate::code::model_label),
         state,
+        cloud: rules::cloud_mark(state, place),
+        note: rules::head_note(state, place),
         step: rules::step_line(
             state,
             live.and_then(|live| live.doing.as_deref()),
             ask.map(|ask| ask.line.as_str()),
+            place,
         ),
         time: rules::time_label(state, created, updated, now),
         branch: rules::branch_line(branch.as_deref(), base.as_deref(), finished),
         changes: shown,
         tests: result.filter(|_| finished).and_then(|result| result.tests.clone()),
         actions: rules::actions(state, reach, shown.is_some()),
+        request: ask.map(|ask| ask.request_id.clone()),
         answering: ask.is_some_and(|ask| cards.answering.contains(&ask.request_id)),
         open: cards.open_fold(child),
         finished_now: finished && updated > 0 && (0..FINISHED_WINDOW).contains(&(now - updated)),
@@ -263,7 +267,7 @@ fn live_of(log: Arc<Mutex<ChildLog>>, lead: &AgentNode, for_session: Option<usiz
         .map(|need| Ask {
             request_id: need.request_id.clone(),
             line: super::agents_tool::model::need_line(lead),
-            inline: need.tool != QUESTION_TOOL && need.tool != PLAN_TOOL,
+            inline: answers_in_place(lead.provider, need),
             for_session,
         });
     Live {
@@ -293,6 +297,7 @@ fn remeasure_changed(ws: &mut Workspace) {
                 open: card.open.is_some(),
                 prompt_open: card.prompt_open,
                 step: card.step.is_some(),
+                request: card.request.clone(),
                 said: card.said.is_some(),
                 tools: card.tools.is_some(),
                 plan: card.plan.len(),

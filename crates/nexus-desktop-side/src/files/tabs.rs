@@ -1,11 +1,11 @@
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::{Files, Palette, recent};
 use crate::file_view::{FileView, FileViewEvent, FileViewState, SavedFile, file_name};
+use crate::ui::tooltip::{self, Tip as _};
 
 /// Open file tabs per session: the Workbench's open-files limit. Past it the oldest tab closes; its file stays in the
 /// tree, where a click opens it again.
@@ -209,10 +209,13 @@ impl Files {
         let place = self.place.clone();
         let guard = self.lifetime.guard();
         let view = cx.new(|cx| FileView::resume(place, saved, guard, window, cx));
-        Self::subscribe_file(view, window, cx)
+        self.subscribe_file(view, window, cx)
     }
 
-    fn subscribe_file(view: Entity<FileView>, window: &mut Window, cx: &mut Context<Self>) -> OpenFile {
+    /// Hold an open file: hear what it asks of the tool, and share focus reading with it.
+    fn subscribe_file(&self, view: Entity<FileView>, window: &mut Window, cx: &mut Context<Self>) -> OpenFile {
+        let focus = self.pdf_focus.clone();
+        view.update(cx, |view, _| view.share_pdf_focus(focus));
         let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| {
             if !this.is_current() || !view.read(cx).is_current() {
                 return;
@@ -332,7 +335,7 @@ impl Files {
             }
             view
         });
-        let file = Self::subscribe_file(view, window, cx);
+        let file = self.subscribe_file(view, window, cx);
         self.select(Selection::Preview(Preview { file, pin_on_load }), cx);
     }
 
@@ -489,7 +492,7 @@ impl Files {
             Selection::Preview(preview) => preview,
             Selection::Tree | Selection::Document(_) => return None,
         };
-        let path: SharedString = preview.file.view.read(cx).path().to_owned().into();
+        let path = preview.file.view.read(cx).path().to_owned();
         let label = file_name(&path).to_owned();
         let close = format!("Close {label}");
         Some(
@@ -509,13 +512,18 @@ impl Files {
                 .text_color(palette.foreground)
                 .cursor_pointer()
                 .hover(|style| style.bg(palette.hover))
-                .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                     if event.click_count() >= 2 {
                         this.pin_preview_tab(cx);
                     }
                 }))
-                .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(tooltip::truncated("file-preview-tab-label", label)),
+                )
                 .child(
                     div()
                         .id("close-file-preview-tab")
@@ -526,7 +534,7 @@ impl Files {
                         .justify_center()
                         .rounded(px(crate::tokens::radius::INLINE))
                         .hover(|style| style.bg(palette.hover))
-                        .tooltip(move |window, cx| Tooltip::new(close.clone()).build(window, cx))
+                        .aria_label(close)
                         .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.browse(window, cx);
@@ -550,7 +558,7 @@ impl Files {
             .children(self.tabs.documents.iter().map(|file| {
                 let id = file.view.entity_id();
                 let view = file.view.read(cx);
-                let path: SharedString = view.path().to_owned().into();
+                let path = view.path().to_owned();
                 let label = file_name(&path).to_owned();
                 let close = format!("Close {label}");
                 let selected = matches!(self.tabs.selection, Selection::Document(current) if current == id);
@@ -570,7 +578,6 @@ impl Files {
                     .when(selected, |tab| {
                         tab.font_weight(FontWeight::SEMIBOLD).text_color(palette.foreground)
                     })
-                    .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(id, cx);
                         if let Some(file) = this.tabs.document(id) {
@@ -580,7 +587,13 @@ impl Files {
                     .when(view.dirty(), |tab| {
                         tab.child(div().flex_none().size(px(6.)).rounded_full().bg(palette.primary))
                     })
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(tooltip::truncated(("file-tab-label", id.as_u64()), label)),
+                    )
                     .child(
                         div()
                             .id("close-file-tab")
@@ -591,7 +604,7 @@ impl Files {
                             .justify_center()
                             .rounded(px(crate::tokens::radius::INLINE))
                             .hover(|style| style.bg(palette.hover))
-                            .tooltip(move |window, cx| Tooltip::new(close.clone()).build(window, cx))
+                            .aria_label(close)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(id, window, cx);
@@ -611,13 +624,10 @@ impl Files {
                 crate::icon_button("add-code-to-chat", Lucide::MessageSquare, palette)
                     .debug_selector(|| "add-code-to-chat".into())
                     .mr(px(6.))
-                    .tooltip(|window, cx| {
-                        crate::shortcut_label::tooltip(
-                            "Add selected code to Chat",
-                            crate::shortcut_label::ADD_IDE_SELECTION,
-                        )
-                        .build(window, cx)
-                    })
+                    .tip_icon_keys(
+                        "Add selected code to the session",
+                        crate::shortcut_label::ADD_IDE_SELECTION,
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(file) = this.ide_source(cx) {
                             file.update(cx, |file, cx| file.focus_source(window, cx));

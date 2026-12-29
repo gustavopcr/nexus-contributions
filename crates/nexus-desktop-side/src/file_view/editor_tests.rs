@@ -22,7 +22,8 @@ fn open<'a>(root: &Path, cx: &'a mut TestAppContext) -> (Entity<FileView>, &'a m
         let place = Place::Here(Ok(crate::code::SessionFolder {
             path: root.to_path_buf(),
             base: None,
-        }));
+        }
+        .into()));
         FileView::new(place, PATH.into(), window, cx)
     })
 }
@@ -329,7 +330,8 @@ fn a_save_completed_during_transfer_becomes_the_restored_drafts_disk_baseline(cx
         let place = Place::Here(Ok(crate::code::SessionFolder {
             path: dir.path().into(),
             base: None,
-        }));
+        }
+        .into()));
         FileView::resume(place, saved, std::sync::Arc::new(|| true), window, cx)
     });
     cx.run_until_parked();
@@ -394,7 +396,7 @@ fn git_blame_follows_the_caret_and_the_unsaved_buffer(cx: &mut TestAppContext) {
     let editor = editor(&view, cx);
     let footer = |cx: &mut VisualTestContext| {
         view.read_with(cx, |view, _| {
-            view.local_document().unwrap().git.as_ref().unwrap().footer().unwrap().0
+            view.local_document().unwrap().git.as_ref().unwrap().footer().unwrap()
         })
     };
     cx.run_until_parked();
@@ -569,7 +571,8 @@ fn leaving_a_tab_cancels_its_pending_reload(cx: &mut TestAppContext) {
         let place = Place::Here(Ok(crate::code::SessionFolder {
             path: dir.path().to_path_buf(),
             base: None,
-        }));
+        }
+        .into()));
         Files::new(place, window, cx)
     });
     files.update_in(cx, |files, window, cx| {

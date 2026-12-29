@@ -11,7 +11,8 @@
 //!
 //! The machine also gets Settings' MCP servers with their values from the keychain (`host_mcp_servers`), when it
 //! connects and after each save. A cloud machine's go through Gateway's relay, which lets only the machine's owner in.
-//! Several apps connected to one machine: the first answer wins, as on the background service.
+//! Several apps connected to one machine: the first answer wins, as on the background service. A cloud session's note
+//! writes go only to the app that holds the session, which each hello names ([`app_id`]).
 //!
 //! A window command (`do_app_action`) of a server's or a cloud machine's agent runs in this build's window for the
 //! sessions and projects it knows on that machine, and is refused for any other (`window_ids.rs`).
@@ -19,6 +20,7 @@
 #[path = "window_ids.rs"]
 mod window_ids;
 
+use nexus_task::SpawnBoxed;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -70,9 +72,27 @@ pub(super) fn call_holds(grant_scope: &str, run: &str, scope: &str, ended: &Hash
     grant_scope == scope && !ended.contains(run)
 }
 
+/// This app's own id, kept in its store's folder `data` (`app-id`), and made there the first time. A cloud machine
+/// sends a session's note writes to the app that holds the session (nexus-host's `session_apps`). It names this app
+/// install, nothing of the person. None: the folder can't keep it, and the hello names no app.
+pub(super) fn app_id(data: &std::path::Path) -> Option<String> {
+    let file = data.join("app-id");
+    if let Ok(id) = std::fs::read_to_string(&file)
+        && let Ok(id) = uuid::Uuid::parse_str(id.trim())
+    {
+        return Some(id.to_string());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&file, &id).ok()?;
+    Some(id)
+}
+
 impl Machines {
     /// The session runner's handles for the servers' tool calls: from now on they are answered.
     pub fn set_server_tools(&self, tools: ServerTools) {
+        if let Some(id) = app_id(&tools.data) {
+            nexus_remote::client::name_app(id);
+        }
         if let Ok(mut held) = self.server_tools.lock() {
             held.tools = Some(tools);
         }
@@ -141,6 +161,8 @@ impl Machines {
             }
         }
         impl nexus_remote::machine::Sink for Offline {
+            fn retire_draft(&self, _thread: &str, _target: nexus_workbench::draft_boundary::DraftTarget<'_>) {}
+
             fn push(&self, _: &nexus_remote::client::Pushed) {}
             fn status(&self, _: &nexus_remote::machine::Status) {}
         }
@@ -166,6 +188,9 @@ impl Machines {
                 threads,
                 followed: Default::default(),
                 since_read: None,
+                changes: Default::default(),
+                engine: None,
+                shells: Default::default(),
             });
         }
     }
@@ -237,7 +262,7 @@ impl Machines {
 
     fn send_mcp_servers(&self, machine: &str, remote: Remote, handed: Value) {
         let machine = machine.to_string();
-        self.runtime.spawn(async move {
+        self.runtime.spawn_boxed(async move {
             // An older host takes none: its agents go on without them, as before.
             if let Err(error) = remote.call(nexus_desktop_mcp::mcp::SERVICE_CALL, handed).await {
                 eprintln!("nexus-desktop-gpui: {machine} took no MCP servers: {error}");
@@ -327,7 +352,8 @@ fn send_reply(me: &std::sync::Weak<Machines>, tools: &ServerTools, machine: &str
     let answered = match remote {
         Ok(remote) => tools
             .runtime
-            .block_on(remote.call(nexus_desktop_mcp::app_socket::REPLY_CALL, args)),
+            .block_on(remote.call(nexus_desktop_mcp::app_socket::REPLY_CALL, args))
+            .map_err(String::from),
         Err(error) => Err(error),
     };
     if let Err(error) = answered {
@@ -341,6 +367,16 @@ pub(super) type ServerToolsCell = Mutex<Held>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app keeps its id across restarts: a cloud machine knows it by that id as the holder of its sessions.
+    #[test]
+    fn the_app_keeps_its_id() {
+        let tmp = tempfile::tempdir().expect("a folder");
+        let first = app_id(tmp.path()).expect("made");
+        assert_eq!(app_id(tmp.path()), Some(first.clone()));
+        let other = tempfile::tempdir().expect("a folder");
+        assert_ne!(app_id(other.path()), Some(first));
+    }
 
     #[test]
     fn a_servers_call_holds_in_its_organization_while_its_run_goes_on() {

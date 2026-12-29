@@ -1,3 +1,4 @@
+use super::format::{axis_text, spend_text};
 use super::*;
 // The gpui_kit glob brings its own `test` macro; this is the standard one.
 use core::prelude::v1::test;
@@ -131,6 +132,152 @@ fn reads_adoption_as_counts() {
 }
 
 #[test]
+fn observed_totals_and_legend_match_the_exact_call_amount() {
+    let data = json!({
+        "totals": {"calls": 11, "spentUsdDecimal": "0.002814"},
+        "groups": [{"key": "t1", "spentUsdDecimal": "0.002814"}],
+        "series": [{"day": "2026-11-01", "spentUsdDecimal": "0.002814", "groupsDecimal": {"t1": "0.002814"}}]
+    });
+    let report = Report::parse(&data).unwrap();
+    let stack = stack_of(&report);
+    for amount in [report.totals.spent, stack.series[0].total, stack.columns[0].total] {
+        assert_eq!(spend_text(amount), "$0.002814");
+    }
+    assert_eq!(cents_signed(-0.002814), "−$0.002814");
+    assert_eq!(cents_signed(0.002814), "+$0.002814");
+}
+
+#[test]
+fn small_spend_keeps_microdollars_but_estimates_do_not_claim_exact_amounts() {
+    assert_eq!(spend_text(0.), "$0.00");
+    assert_eq!(spend_text(0.000001), "$0.000001");
+    assert_eq!(spend_text(0.006), "$0.006");
+    assert_eq!(spend_text(0.009999), "$0.009999");
+    assert_eq!(projected_text(0.), "$0.00");
+    assert_eq!(projected_text(0.000001 / 30.), "<$0.01");
+    assert_eq!(projected_text(0.009999), "<$0.01");
+    assert_eq!(projected_text(0.01), "$0.01");
+    assert_eq!(spend_text(0.01), "$0.01");
+    assert_eq!(spend_text(1234.56), "$1,234.56");
+}
+
+#[test]
+fn overview_uses_the_decimal_total_and_series_without_rounding_the_call() {
+    let mut data = report();
+    let small = json!({"spentUsd": 0, "spentUsdDecimal": "0.002814", "calls": 11});
+    data["totals"] = small.clone();
+    data["groups"] = json!([small.clone()]);
+    data["groups"][0]["key"] = json!("t1");
+    data["groups"][0]["label"] = json!("Team");
+    data["series"][0] = small;
+    data["series"][0]["day"] = json!("2026-11-01");
+    data["series"][0]["groups"] = json!({"t1": 0});
+    data["series"][0]["groupsDecimal"] = json!({"t1": "0.002814"});
+    let budget = Spend::parse(&json!({
+        "periodSpentUsd": 0, "periodSpentUsdDecimal": "0.002814",
+        "reservedUsdDecimal": "0.000001", "remainingUsdDecimal": "0.004999"
+    }))
+    .unwrap();
+    assert_eq!(budget.spent, 0.002814);
+    assert_eq!(spend_text(budget.spent), "$0.002814");
+    assert_eq!(spend_text(budget.reserved), "$0.000001");
+    assert_eq!(spend_text(budget.remaining), "$0.004999");
+    let report = Report::parse(&data).unwrap();
+    let stack = stack_of(&report);
+    assert_eq!(report.totals.calls, 11);
+    assert_eq!(report.totals.spent, 0.002814);
+    assert_eq!(stack.columns[0].values[0], 0.002814);
+    assert_eq!(spend_text(stack.series[0].total), usd_decimal("0.002814"));
+}
+
+#[test]
+fn signed_sub_cent_threshold_tolerates_decimal_subtraction() {
+    assert_eq!(cents_signed(0.03 - 0.02), "+$0.01");
+    assert_eq!(cents_signed(0.02 - 0.03), "−$0.01");
+    assert_eq!(cents_signed(100.01 - 100.), "+$0.01");
+    assert_eq!(cents_signed(100. - 99.990001), "+$0.009999");
+    assert_eq!(cents_signed(100_000.03 - 100_000.02), "+$0.01");
+    assert_eq!(cents_signed(100_000.02 - 100_000.03), "−$0.01");
+    assert_eq!(cents_signed(100_000.03 - 100_000.020001), "+$0.009999");
+}
+
+#[test]
+fn movers_include_a_one_cent_rise() {
+    let report = |spent: f64| {
+        Report::parse(&json!({
+            "totals": {},
+            "groups": [{ "key": "t1", "label": "Engineering", "spentUsd": spent }]
+        }))
+        .unwrap()
+    };
+    let now = report(0.03);
+    let before = report(0.02);
+    let moved = movers(&[("Team", &now, &before)]);
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].0, "Engineering");
+    assert_eq!(moved[0].1, "Team");
+    assert_eq!(moved[0].2, 0.01);
+}
+
+#[test]
+fn small_other_series_omits_empty_days_but_keeps_one_microdollar() {
+    let mut data = report();
+    data["groups"] = json!([
+        {"key":"a", "spentUsdDecimal":"1.400000"}, {"key":"b", "spentUsdDecimal":"0.200000"},
+        {"key":"c", "spentUsdDecimal":"0.000002"}, {"key":"d", "spentUsdDecimal":"0.000001"}
+    ]);
+    data["series"] = json!([
+        {"day":"2026-11-01", "spentUsdDecimal":"0.800000", "groupsDecimal":{"a":"0.700000","b":"0.100000"}},
+        {"day":"2026-11-02", "spentUsdDecimal":"0.800003", "groupsDecimal":{"a":"0.700000","b":"0.100000","c":"0.000002","d":"0.000001"}}
+    ]);
+    let stack = stack_of(&Report::parse(&data).unwrap());
+    assert_eq!(stack.series[3].label, "Other");
+    assert_eq!(stack.columns[0].values[3], 0.);
+    assert_eq!(stack.columns[1].values[3], 0.000001);
+    assert_eq!(spend_text(stack.series[3].total), "$0.000001");
+}
+
+#[test]
+fn signed_sub_cent_adjustments_keep_their_sign() {
+    assert_eq!(cents_signed(0.0), "$0.00");
+    assert_eq!(cents_signed(0.004), "+$0.004");
+    assert_eq!(cents_signed(0.006), "+$0.006");
+    assert_eq!(cents_signed(0.01), "+$0.01");
+    assert_eq!(cents_signed(-0.004), "−$0.004");
+    assert_eq!(cents_signed(-0.006), "−$0.006");
+    assert_eq!(cents_signed(-0.01), "−$0.01");
+    assert_eq!(cents_signed(1.25), "+$1.25");
+}
+
+#[test]
+fn small_chart_ticks_have_distinct_labels() {
+    let (top, ticks) = axis(0.002814);
+    let labels = ticks.map(|tick| axis_text(tick, top));
+    assert_eq!(labels, ["$0.00", "$0.001", "$0.002", "$0.003"]);
+
+    let (top, ticks) = axis(0.015);
+    let labels = ticks.map(|tick| axis_text(tick, top));
+    assert_eq!(labels, ["$0.00", "$0.005", "$0.01", "$0.015"]);
+
+    let (top, ticks) = axis(0.007);
+    assert_eq!(
+        ticks.map(|tick| axis_text(tick, top)),
+        ["$0.00", "$0.0025", "$0.005", "$0.0075"]
+    );
+    let (top, ticks) = axis(0.000001);
+    assert_eq!(
+        ticks.map(|tick| axis_text(tick, top)),
+        ["$0.00", "$0.0000005", "$0.000001", "$0.0000015"]
+    );
+    let (top, ticks) = axis(1e-14);
+    let labels = ticks.map(|tick| axis_text(tick, top));
+    assert!(labels.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(labels.iter().all(|label| label.len() <= 12));
+    assert_eq!(axis_text(0.5, 1.5), "$0.50");
+    assert_eq!(axis_text(5., 15.), "$5");
+}
+
+#[test]
 fn money_dates_and_amounts() {
     assert_eq!(cents(1234.5), "$1,234.50");
     assert_eq!(cents(-0.314), "−$0.31");
@@ -232,4 +379,76 @@ fn paces_the_month() {
     assert_eq!(projected, 150.);
     assert_eq!(last, "2026-11-30");
     assert_eq!(verdict, "over");
+}
+
+/// Overview and Limits name the budget's own period: a weekly budget's $15 is never "this month" or "a month", and
+/// its meter starts on the week's first day, not the month's.
+#[test]
+fn the_budget_period_names_overview_and_limits() {
+    let today = 20_808; // 2026-12-21
+    for (period, resets, spent, per, stop, start) in [
+        (
+            json!("day"),
+            json!("2026-12-22T00:00:00Z"),
+            "Spent today",
+            "a day",
+            "day's spend",
+            "2026-12-21",
+        ),
+        (
+            json!("week"),
+            json!("2026-12-28T00:00:00Z"),
+            "Spent this week",
+            "a week",
+            "week's spend",
+            "2026-12-21",
+        ),
+        (
+            json!("month"),
+            json!("2027-01-01T00:00:00Z"),
+            "Spent this month",
+            "a month",
+            "month's spend",
+            "2026-12-01",
+        ),
+        // An older Gateway sends no period: the month, as before.
+        (
+            Value::Null,
+            Value::Null,
+            "Spent this month",
+            "a month",
+            "month's spend",
+            "2026-12-01",
+        ),
+    ] {
+        let spend = Spend::parse(&json!({
+            "budgetUsd": 100, "periodSpentUsd": 15, "reservedUsd": 0, "remainingUsd": 85,
+            "budgetPeriod": period, "resetsAt": resets
+        }))
+        .unwrap();
+        let words = spend.budget_period();
+        assert_eq!((words.spent_label(), words.per()), (spent, per), "{period}");
+        assert!(words.stop_line().contains(stop), "{period}");
+        assert_eq!(iso_day(spend.period_start(today)), start, "{period}");
+    }
+}
+
+/// "Active people" counts who started a session, not who spent: two people ran sessions, one on their own plan with
+/// $0 metered, and both count.
+#[test]
+fn active_people_count_sessions_not_spend() {
+    let sessions = |scope: &str, people: Value| {
+        let totals =
+            json!({ "started": 3, "succeeded": 2, "failed": 0, "interrupted": 0, "lost": 0, "people": people });
+        Load::Ready(Some(
+            SessionStats::parse(&json!({ "scope": scope, "totals": totals, "groups": [], "series": [] })).unwrap(),
+        ))
+    };
+    assert_eq!(active_people(&sessions("org", json!(2))).as_deref(), Some("2"));
+    // No count from an older Gateway, a member's own sessions, an unserved route or a failed read: the figure leaves
+    // the board.
+    assert_eq!(active_people(&sessions("org", Value::Null)), None);
+    assert_eq!(active_people(&sessions("member", json!(1))), None);
+    assert_eq!(active_people(&Load::Ready(None)), None);
+    assert_eq!(active_people(&Load::Failed("timed out".into())), None);
 }

@@ -12,8 +12,13 @@ pub mod grant;
 pub mod handed_subsessions;
 pub mod http;
 pub(crate) use http::{CREW_INSTRUCTIONS, REPORT_INSTRUCTIONS, TERMINAL_INSTRUCTIONS};
+pub mod bot_memory;
+pub mod bot_setup;
+mod bot_turn;
 pub mod bots;
+pub mod get_repository;
 mod inbox_tools;
+pub mod keep_awake;
 mod list_projects;
 mod read_session_result;
 pub mod tools;
@@ -29,7 +34,7 @@ use crate::harness::{AppTools, harness};
 use crate::process::Spawn;
 use crate::store::ThreadRecord;
 use crate::{Live, Workbench};
-pub use grant::{Grant, Toolsets};
+pub use grant::{AppActions, Grant, Toolsets};
 
 /// The server's name in the agents' configs, and in their tool names (`mcp__nexus_app__start_session`). Settings
 /// refuses a server of its own under it.
@@ -45,6 +50,14 @@ pub(crate) fn logged_app_tool(name: &str) -> Option<&str> {
     } else {
         Some(name)
     }
+}
+
+/// Whether Claude Code's approval names a Nexus terminal tool that can execute commands.
+pub(crate) fn claude_terminal_operation(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")
+        .and_then(|qualified| qualified.split_once("__"))
+        .filter(|(server, name)| *server == SERVER && crate::terminal::EXECUTION_TOOLS.contains(name))
+        .and_then(|(_, name)| name.strip_prefix("terminal_"))
 }
 
 /// The variable that carries the run's token to the agent. Never in its arguments.
@@ -131,10 +144,11 @@ pub enum AppToolAccess {
     /// stay, under the agent's own permission check.
     NoTerminal,
     ReportOnly,
+    MemoryOnly,
 }
 
 impl AppToolAccess {
-    fn restrict(self, tools: Toolsets) -> Toolsets {
+    pub(crate) fn restrict(self, tools: Toolsets) -> Toolsets {
         match self {
             Self::Full => tools,
             Self::NoTerminal => Toolsets {
@@ -145,10 +159,15 @@ impl AppToolAccess {
                 report: tools.report,
                 ..Toolsets::default()
             },
+            Self::MemoryOnly => Toolsets {
+                memory: tools.memory,
+                ..Toolsets::default()
+            },
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum ResultPageAccess {
     Unavailable,
     Granted,
@@ -162,10 +181,7 @@ pub(crate) enum ResultPageAccess {
 /// Auto). The policy gate in
 /// `do_app_action` holds for all. A sandboxed Antigravity run gets none ([`AppToolAccess::ReportOnly`]).
 fn grants_app_actions(tools: &AppTools) -> bool {
-    matches!(
-        tools,
-        AppTools::ClaudeOptions { .. } | AppTools::CodexOverride | AppTools::AcpHttp(_)
-    )
+    tools.offered()
 }
 
 /// The tools available under this run's grant, as listed by the server.
@@ -185,11 +201,26 @@ pub(crate) fn definitions(
     if toolsets.terminal {
         listed.extend(crate::terminal::definitions(steers_mid_turn));
     }
-    if toolsets.app {
+    if toolsets.app_actions() {
         listed.extend(actions::definitions());
     }
     if toolsets.bots {
         listed.extend(bots::definitions());
+    }
+    if toolsets.bot_memory {
+        listed.extend(bot_memory::definitions());
+    }
+    if toolsets.bot_setup {
+        listed.extend(bot_setup::definitions());
+    }
+    if toolsets.awake {
+        listed.push(keep_awake::definition());
+    }
+    if toolsets.repositories {
+        listed.push(get_repository::definition());
+    }
+    if toolsets.memory {
+        listed.extend(nexus_agent_memory::tools::definitions());
     }
     listed
 }
@@ -198,11 +229,11 @@ pub(crate) fn definitions(
 /// Include loopback in both proxy exclusions so the credential reaches the app directly.
 /// Claude Code and Codex pre-approve every crew tool but [`tools::ASKS`], which the person approves each call.
 pub fn inject(spawn: &mut Spawn, agent: SessionAgent, grant: &Grant, port: u16) -> Option<Value> {
-    inject_tools(spawn, harness(agent).app_tools(), grant, port)
+    inject_tools(spawn, agent, harness(agent).app_tools(), grant, port)
 }
 
-fn inject_tools(spawn: &mut Spawn, tools: AppTools, grant: &Grant, port: u16) -> Option<Value> {
-    let url = format!("http://127.0.0.1:{port}/mcp/{}", grant.agent_id);
+fn inject_tools(spawn: &mut Spawn, agent: SessionAgent, tools: AppTools, grant: &Grant, port: u16) -> Option<Value> {
+    let url = server_url(port, &grant.agent_id);
     let timeout = TOOL_TIMEOUT.as_secs();
     let entry = match tools {
         AppTools::ClaudeOptions {
@@ -227,15 +258,30 @@ fn inject_tools(spawn: &mut Spawn, tools: AppTools, grant: &Grant, port: u16) ->
                 allowed.extend(
                     crate::terminal::NAMES
                         .iter()
+                        .filter(|name| {
+                            agent != SessionAgent::Claude || !crate::terminal::EXECUTION_TOOLS.contains(name)
+                        })
                         .map(|name| format!("mcp__{SERVER}__{name}")),
                 );
             }
             // Pre-allowed: the policy gate in `do_app_action` decides what runs, as Codex's "approve" leaves it to.
-            if grant.toolsets.app {
+            if grant.toolsets.app_actions() {
                 allowed.extend(actions::NAMES.iter().map(|name| format!("mcp__{SERVER}__{name}")));
             }
             if grant.toolsets.bots {
                 allowed.extend(allowed_bot_tools());
+            }
+            // Pre-allowed: Gateway holds each call to the run's own bot, and a read-only run to reads.
+            if grant.toolsets.bot_memory {
+                allowed.extend(bot_memory::NAMES.iter().map(|name| format!("mcp__{SERVER}__{name}")));
+            }
+            // Pre-allowed: a proposal changes nothing. The owner's own accept, on Gateway, does.
+            if grant.toolsets.bot_setup {
+                allowed.extend(bot_setup::NAMES.iter().map(|name| format!("mcp__{SERVER}__{name}")));
+            }
+            // Pre-allowed: a hold is bounded, the person sees it, and they end it.
+            if grant.toolsets.awake {
+                allowed.push(format!("mcp__{SERVER}__{}", keep_awake::NAME));
             }
             spawn.args.push(format!("--allowedTools={}", allowed.join(",")));
             if grant.toolsets.terminal && disallow_native_shell {
@@ -275,12 +321,12 @@ fn inject_tools(spawn: &mut Spawn, tools: AppTools, grant: &Grant, port: u16) ->
             None
         }
         // ACP registers the server directly, independently of OpenCode's merged configuration.
-        AppTools::AcpHttp(_) => Some(json!({
-            "type": "http",
-            "name": SERVER,
-            "url": url,
-            "headers": [{"name": "Authorization", "value": format!("Bearer {}", grant.token)}],
-        })),
+        AppTools::AcpHttp(_) => Some(acp_http_server(grant, port)),
+        AppTools::SessionHttp => {
+            let mut server = acp_http_server(grant, port);
+            server["toolTimeoutSec"] = json!(timeout.min(86_400));
+            Some(server)
+        }
         AppTools::NotOffered => return None,
     };
     if entry.is_none() {
@@ -299,12 +345,34 @@ fn inject_tools(spawn: &mut Spawn, tools: AppTools, grant: &Grant, port: u16) ->
     entry
 }
 
+fn server_url(port: u16, agent_id: &str) -> String {
+    format!("http://127.0.0.1:{port}/mcp/{agent_id}")
+}
+
+pub(crate) fn acp_http_server(grant: &Grant, port: u16) -> Value {
+    json!({
+        "type": "http",
+        "name": SERVER,
+        "url": server_url(port, &grant.agent_id),
+        "headers": [{"name": "Authorization", "value": format!("Bearer {}", grant.token)}],
+    })
+}
+
 /// `MCP_TOOL_TIMEOUT` for a Claude run: the inherited value when it is longer than [`TOOL_TIMEOUT`], else that.
 fn tool_timeout_ms(inherited: Option<&str>) -> u128 {
     let least = TOOL_TIMEOUT.as_millis();
     inherited
         .and_then(|value| value.trim().parse::<u128>().ok())
         .map_or(least, |value| value.max(least))
+}
+
+/// The longest one tool call from `caller`'s agent may wait ([`LocalAgentT::tool_wait_limit`]). `None` when its agent
+/// has no limit of its own, or when no run of `caller` is live.
+///
+/// [`LocalAgentT::tool_wait_limit`]: nexus_local_agents::agents::LocalAgentT::tool_wait_limit
+pub(crate) fn tool_wait_limit(workbench: &Workbench, caller: &str) -> Option<Duration> {
+    let agent = workbench.live(caller)?.agent.coding()?;
+    nexus_local_agents::agents::local(agent).tool_wait_limit()
 }
 
 fn with_loopback(value: Option<&str>) -> String {
@@ -410,12 +478,16 @@ impl Workbench {
             FEATURE.to_string(),
             crate::commands::FEATURE.to_string(),
             crate::connection::FEATURE.to_string(),
+            crate::code_skills::FEATURE.to_string(),
+            crate::code_skills::MCP_FEATURE.to_string(),
             CONTROLS_FEATURE.to_string(),
             crate::session_choice::FEATURE.to_string(),
             crate::session_choice::PLACE_FEATURE.to_string(),
             crate::clone::FEATURE.to_string(),
             crate::dirs::FEATURE.to_string(),
+            crate::folder_setup::FEATURE.to_string(),
             crate::diff_source::FEATURE.to_string(),
+            crate::commit_files::FEATURE.to_string(),
             crate::project_files::FEATURE.to_string(),
             crate::output_files::FEATURE.to_string(),
             crate::output_files::PIECES_FEATURE.to_string(),
@@ -425,6 +497,7 @@ impl Workbench {
             crate::side_chat::FEATURE.to_string(),
             crate::side_chat::READ_ONLY_FEATURE.to_string(),
             crate::moving::FEATURE.to_string(),
+            crate::send_once::FEATURE.to_string(),
         ];
         if self.config().terminal {
             features.push(crate::terminal::FEATURE.into());
@@ -463,6 +536,7 @@ impl Workbench {
         live: &Live,
         spawn: &mut Spawn,
         mcp: &mut crate::mcp_servers::SessionMcp,
+        startup_directory: Option<&std::path::Path>,
     ) {
         let summary = &record.summary;
         let tools = harness(summary.agent).app_tools();
@@ -474,22 +548,51 @@ impl Workbench {
             _ => AppToolAccess::Full,
         };
         mcp.app_servers.tool_access = access;
+        // Every agent on a cloud machine, when Gateway serves them: Gateway admits only a bot's run.
+        let on_cloud = self.machine_awake().is_some();
+        let (bot_memory, bot_setup) = tokio::join!(
+            bot_memory::offered(on_cloud, self.inner.host.bots_gateway()),
+            bot_setup::offered(on_cloud, self.inner.host.bots_gateway()),
+        );
         let toolsets = access.restrict(Toolsets {
             crew: self.crew_enabled(summary),
             report: summary.parent_thread_id.is_some(),
-            terminal: self.config().terminal,
-            // The session the person talks to acts on the app, while its orchestration is on; a subsession reports
-            // to it instead.
-            app: summary.orchestration && summary.parent_thread_id.is_none() && grants_app_actions(&tools),
+            terminal: self.config().terminal
+                && crate::agent_sandbox::shared_terminal_available(
+                    std::env::consts::OS,
+                    self.sandbox_policy(&summary.id, summary.agent),
+                ),
+            app: if !summary.orchestration || !grants_app_actions(&tools) {
+                AppActions::None
+            } else if summary.parent_thread_id.is_none() {
+                AppActions::Full
+            } else if self.inner.host.mcp_setup().is_some() {
+                AppActions::Setup
+            } else {
+                AppActions::None
+            },
             // Only an agent that asks the person per call gets them: create_bot and set_bots_policy always ask first.
             bots: grants_app_actions(&tools) && self.bots_on().await,
+            // Every agent on a cloud machine: the machine is the session's own.
+            awake: on_cloud,
+            repositories: self.later_repositories().is_some(),
+            bot_memory,
+            bot_setup,
             ..Toolsets::default()
         });
-        if !toolsets.crew && !toolsets.report && !toolsets.terminal && !toolsets.app && !toolsets.bots {
+        if !toolsets.crew
+            && !toolsets.report
+            && !toolsets.terminal
+            && !toolsets.app_actions()
+            && !toolsets.bots
+            && !toolsets.bot_memory
+            && !toolsets.repositories
+            && !toolsets.bot_setup
+        {
             return;
         }
         let notice = |text: String| {
-            if let Err(error) = self.append(&summary.id, WbEvent::Notice { text }) {
+            if let Err(error) = self.append(&summary.id, WbEvent::notice(text)) {
                 eprintln!("nexus-workbench: {}: {error}", summary.id);
             }
         };
@@ -502,7 +605,7 @@ impl Workbench {
         ) {
             // The walk up the folders reads files, which may be slow (a network mount): off the async workers.
             let cwd = spawn.cwd.clone();
-            let named = tokio::task::spawn_blocking(move || folder_names_server(&cwd))
+            let named = nexus_task::spawn_blocking(move || folder_names_server(&cwd))
                 .await
                 .unwrap_or(true);
             if named {
@@ -511,7 +614,13 @@ impl Workbench {
             }
         }
         if let AppTools::AcpHttp(profile) = tools {
-            let probe = match (profile.prepare)(self.inner.host.as_ref(), spawn).await {
+            let Some(prepare) = profile.prepare else { return };
+            let probe = match prepare(
+                self.inner.host.as_ref(),
+                &spawn.with_working_directory(startup_directory),
+            )
+            .await
+            {
                 Ok(probe) => probe,
                 Err(text) => {
                     notice(text);
@@ -542,7 +651,7 @@ impl Workbench {
             grant.choice_identity = self.inner.host.session_choice_identity();
             grant.clone()
         };
-        let server = inject_tools(spawn, tools, &grant, port);
+        let server = inject_tools(spawn, summary.agent, tools, &grant, port);
         self.inner
             .host
             .remember_app_tool_credential(summary.agent, &grant.token);
@@ -626,11 +735,13 @@ mod tests {
         grant
     }
 
-    /// Whether a tool writes what outlasts the crew. A new tool fails here until it is sorted.
+    /// Whether a tool changes what outlasts the crew. A new tool fails here until it is sorted. `schedule_session` adds
+    /// only a draft that is off (`tests/orchestra/schedule_enable.rs` holds it to that).
     fn lasting(name: &str) -> bool {
         match name {
-            tools::SCHEDULE | tools::UNSCHEDULE => true,
+            tools::UNSCHEDULE => true,
             tools::START
+            | tools::SCHEDULE
             | tools::MESSAGE
             | tools::WAIT
             | tools::READ_SESSION_RESULT
@@ -647,6 +758,8 @@ mod tests {
             | tools::INBOX_EDIT
             | tools::INBOX_READ
             | tools::SCHEDULES
+            // It only asks: the person's click on its card turns the schedule on.
+            | tools::REQUEST_ENABLE
             | tools::CHECK_USAGE => false,
             _ => panic!("{name}: say whether it writes what outlasts the crew"),
         }
@@ -681,6 +794,69 @@ mod tests {
         assert_eq!(names, bots::NAMES);
         let off = definitions(Toolsets::default(), false, crate::linked::SubsessionAgents::all());
         assert!(off.is_empty());
+    }
+
+    /// From the launch's choice to what the agent sees: a cloud machine with bot memory served lists the five tools,
+    /// pre-allows them for Claude Code and dispatches them; one without, or a local machine, gets none of it.
+    #[tokio::test]
+    async fn bot_memory_reaches_an_agent_only_on_a_cloud_machine_that_gateway_serves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (cloud, features, wanted) in [
+            (true, json!({"bots": true, "botMemory": true}), true),
+            (true, json!({"bots": true}), false),
+            (false, json!({"bots": true, "botMemory": true}), false),
+        ] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let (count, me) = (
+                asked.clone(),
+                json!({"tenant": {"id": "ten_1"}, "features": features}).to_string(),
+            );
+            let server = nexus_task::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{me}",
+                        me.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+            });
+            let gateway = nexus_client::Client::new(nexus_client::ClientOptions::new(&url));
+            let on = bot_memory::offered(cloud, Some(gateway)).await;
+            assert_eq!(on, wanted, "cloud {cloud}, {features}");
+            if !cloud {
+                assert_eq!(asked.load(Ordering::SeqCst), 0, "a local machine never asks Gateway");
+            }
+            let mut grant = grant();
+            grant.toolsets = Toolsets {
+                bot_memory: on,
+                ..Toolsets::default()
+            };
+            let listed = definitions(grant.toolsets, false, crate::linked::SubsessionAgents::all());
+            let names: Vec<_> = listed.iter().filter_map(|tool| tool["name"].as_str()).collect();
+            assert_eq!(names, if on { bot_memory::NAMES.to_vec() } else { Vec::new() });
+            let mut claude = spawn(&["-p"], &[]);
+            inject(&mut claude, SessionAgent::Claude, &grant, 1);
+            let allowed = claude
+                .args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--allowedTools="))
+                .unwrap_or_default();
+            for name in bot_memory::NAMES {
+                assert_eq!(
+                    allowed.split(',').any(|each| each == format!("mcp__{SERVER}__{name}")),
+                    on,
+                    "{name}"
+                );
+            }
+            server.abort();
+        }
+        assert!(!bot_memory::offered(true, None).await, "signed out: none");
     }
 
     #[test]
@@ -734,7 +910,7 @@ mod tests {
                  mcp__nexus_app__wait_sessions,mcp__nexus_app__read_session_result,mcp__nexus_app__list_sessions,mcp__nexus_app__list_projects,mcp__nexus_app__stop_session,\
                  mcp__nexus_app__handoff_session,mcp__nexus_app__archive_session,mcp__nexus_app__subscribe_session,mcp__nexus_app__edit_message,mcp__nexus_app__message_status,\
                  mcp__nexus_app__inbox_send,mcp__nexus_app__inbox_status,mcp__nexus_app__inbox_edit,mcp__nexus_app__inbox_read,\
-                 mcp__nexus_app__list_schedules,mcp__nexus_app__check_usage"
+                 mcp__nexus_app__schedule_session,mcp__nexus_app__list_schedules,mcp__nexus_app__request_schedule_enable,mcp__nexus_app__check_usage"
                     .to_string(),
             ]
         );
@@ -763,8 +939,7 @@ mod tests {
                 format!(
                     "mcp_servers.nexus_app={{url=\"http://127.0.0.1:4123/mcp/{id}\",bearer_token_env_var=\
                      \"NEXUS_APP_MCP_TOKEN\",tool_timeout_sec=660,startup_timeout_sec=10,\
-                     default_tools_approval_mode=\"approve\",tools={{schedule_session={{approval_mode=\"prompt\"}},\
-                     cancel_schedule={{approval_mode=\"prompt\"}}}}}}"
+                     default_tools_approval_mode=\"approve\",tools={{cancel_schedule={{approval_mode=\"prompt\"}}}}}}"
                 ),
                 "app-server".to_string(),
             ]
@@ -825,7 +1000,7 @@ mod tests {
     fn both_agents_run_the_app_tools_without_a_prompt_when_granted() {
         for app in [false, true] {
             let mut grant = grant();
-            grant.toolsets.app = app;
+            grant.toolsets.app = if app { AppActions::Full } else { AppActions::None };
             let mut claude = spawn(&["-p"], &[]);
             inject(&mut claude, SessionAgent::Claude, &grant, 1);
             let allowed = claude
@@ -861,13 +1036,13 @@ mod tests {
             crew: true,
             report: true,
             terminal: true,
-            app: true,
+            app: AppActions::Full,
             ..Toolsets::default()
         };
         let kept = AppToolAccess::NoTerminal.restrict(all);
-        assert!(kept.app && kept.crew && !kept.terminal);
+        assert!(kept.app_actions() && kept.crew && !kept.terminal);
         let sandboxed = AppToolAccess::ReportOnly.restrict(all);
-        assert!(!sandboxed.app && sandboxed.report);
+        assert!(!sandboxed.app_actions() && sandboxed.report);
     }
 
     #[test]
@@ -962,6 +1137,10 @@ pub fn switch_shown(offered: bool, at_depth_limit: bool) -> bool {
 }
 
 #[cfg(test)]
+#[path = "bot_memory_dispatch_tests.rs"]
+mod bot_memory_dispatch_tests;
+
+#[cfg(test)]
 mod switch_tests {
     #[test]
     fn the_switch_requires_host_support_and_room_in_the_tree() {
@@ -977,11 +1156,33 @@ mod terminal_routing_tests {
     use super::*;
     use std::{collections::HashMap, path::PathBuf};
     #[test]
+    fn a_windows_sandbox_launch_omits_shared_terminal_instructions() {
+        let terminal =
+            crate::agent_sandbox::shared_terminal_available("windows", crate::agent_sandbox::Policy::Desktop);
+        let channel = crate::harness::Instructions::All { file: true };
+        let prompt = crate::startup_memory::inline_prompt(channel, None, None, terminal)
+            .expect("explicit instructions even without extra project text");
+        assert!(!prompt.contains(crate::driver::TERMINAL_GUIDANCE));
+        assert!(prompt.contains(crate::driver::SESSIONS_GUIDANCE));
+    }
+
+    #[test]
     fn native_command_tools_are_removed_only_when_the_shared_tools_are_attached() {
-        for terminal in [false, true] {
+        use crate::agent_sandbox::{Policy, shared_terminal_available};
+        for (platform, policy, terminal) in [
+            ("windows", Policy::Desktop, false),
+            ("windows", Policy::Exempt, true),
+            ("linux", Policy::Desktop, true),
+            ("macos", Policy::Desktop, true),
+        ] {
+            assert_eq!(shared_terminal_available(platform, policy), terminal);
             let mut grant = Grant::new();
             grant.toolsets.crew = true;
-            grant.toolsets.terminal = terminal;
+            grant.toolsets.terminal = shared_terminal_available(platform, policy);
+            let listed = definitions(grant.toolsets, false, crate::linked::SubsessionAgents::all());
+            assert_eq!(listed.iter().any(|tool| tool["name"] == "terminal_run"), terminal);
+            let prompt = crate::driver::instructions_with_terminal(terminal);
+            assert_eq!(prompt.contains(crate::driver::TERMINAL_GUIDANCE), terminal);
             let mut claude = Spawn {
                 program: "claude".into(),
                 args: vec!["-p".into()],
@@ -993,13 +1194,43 @@ mod terminal_routing_tests {
                 claude.args.iter().any(|arg| arg == "--disallowedTools=Bash,KillShell"),
                 terminal
             );
-            assert_eq!(
-                claude
-                    .args
-                    .iter()
-                    .any(|arg| arg.contains("mcp__nexus_app__terminal_run")),
-                terminal
-            );
+            let allowed = claude
+                .args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--allowedTools="))
+                .expect("terminal tool allow-list");
+            let terminal_grants: Vec<_> = allowed
+                .split(',')
+                .filter(|name| name.starts_with("mcp__nexus_app__terminal_"))
+                .collect();
+            let expected = [
+                "mcp__nexus_app__terminal_read",
+                "mcp__nexus_app__terminal_request_user",
+                "mcp__nexus_app__terminal_list",
+                "mcp__nexus_app__terminal_interrupt",
+                "mcp__nexus_app__terminal_stop",
+            ];
+            assert_eq!(terminal_grants, if terminal { &expected[..] } else { &[] });
+            let mut nexus = Spawn {
+                program: "nexus".into(),
+                args: vec!["__agent".into()],
+                env: HashMap::new(),
+                cwd: PathBuf::from("/tmp"),
+            };
+            inject(&mut nexus, SessionAgent::Nexus, &grant, 1234);
+            let nexus_allowed = nexus
+                .args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--allowedTools="))
+                .expect("terminal tool allow-list");
+            for name in crate::terminal::NAMES {
+                assert_eq!(
+                    nexus_allowed
+                        .split(',')
+                        .any(|tool| tool == format!("mcp__{SERVER}__{name}")),
+                    terminal
+                );
+            }
             let mut codex = Spawn {
                 program: "codex".into(),
                 args: vec!["app-server".into()],

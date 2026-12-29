@@ -13,10 +13,23 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 
+#[cfg(test)]
+#[path = "tests/reply_recovery.rs"]
+mod reply_recovery;
+
+#[cfg(test)]
+#[path = "tests/draft_order.rs"]
+mod draft_order;
+
+#[cfg(test)]
+#[path = "tests/lost_push.rs"]
+mod lost_push;
+
 /// The stand-in host's sessions: what `wb_overview` and `wb_thread_page` read, and the pushes it sends.
 #[derive(Default)]
 pub struct Host {
     pub threads: Vec<Value>,
+    pub calls: Vec<String>,
     /// The texts `wb_send` took, in order.
     pub sent: Vec<String>,
     /// The arguments each `wb_send_files` took, in order: a message with files.
@@ -27,6 +40,7 @@ pub struct Host {
     pub setup: Vec<Value>,
     /// How many `wb_cloud_setup_retry` calls came.
     pub setup_retries: u32,
+    pub result_reads: usize,
     /// Project `p1`'s commands (`wb_project_scripts`, as a JSON list) and its setup script.
     pub scripts: Value,
     pub project_setup: Option<String>,
@@ -36,9 +50,21 @@ pub struct Host {
     pub memory: Vec<(Value, usize)>,
     /// `host_memory` is refused by the host (as an older host, or a failed write), and its copy is not taken.
     pub refuse_memory: bool,
-    /// The host's schedules, as `wb_schedules` lists them; `wb_schedule_save` and `wb_schedule_delete` change them.
+    /// The host's schedules, as `wb_schedules` lists them; `wb_schedule_save`, `wb_schedule_pause` and `wb_schedule_delete` change them.
     pub schedules: Vec<Value>,
+    /// An older host, which does not know `wb_schedule_pause`.
+    pub no_schedule_pause: bool,
     events: Vec<Value>,
+    events_reads: Vec<(String, i64)>,
+    /// A durable event logged after catch-up and visible in the next reply refresh page.
+    reply_refresh_event: Option<Value>,
+    /// Full drafts sent again when the service reads a latest page.
+    pub reply_drafts: HashMap<String, Value>,
+    pub reply_refreshes: Vec<String>,
+    pub refuse_threads_once: bool,
+    /// Model the host answering a page before its timer sends the rearmed drafts.
+    withhold_reply_drafts: bool,
+    pub recovery_holds: Vec<nexus_workbench::awake::Hold>,
     /// The newest connection's push channel: pushes go here, as to the machine the app talks to now.
     client: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
     /// The channels of the connections before it, kept open. A connection ends when its channel drops, and one fake
@@ -56,7 +82,13 @@ pub struct Fake {
     pub host: Arc<Mutex<Host>>,
     /// The next `wb_overview` reply waits for `release`: a read that lands after a newer answer.
     late_overview: AtomicBool,
-    release: tokio::sync::Notify,
+    pub hold_sign_in: AtomicBool,
+    pub sign_in_held: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    /// Hold one catch-up response until the test has queued the live pushes.
+    late_events: AtomicBool,
+    events_held: tokio::sync::Notify,
+    page_sent: tokio::sync::Notify,
     /// How many `wb_overview` calls came.
     overviews: AtomicU32,
     /// What its hello says the host does.
@@ -78,6 +110,11 @@ impl Fake {
             opened: AtomicU32::new(0),
             host: Arc::default(),
             late_overview: AtomicBool::new(false),
+            hold_sign_in: AtomicBool::new(false),
+            sign_in_held: tokio::sync::Notify::new(),
+            late_events: AtomicBool::new(false),
+            events_held: tokio::sync::Notify::new(),
+            page_sent: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             overviews: AtomicU32::new(0),
             features: features.iter().map(|feature| feature.to_string()).collect(),
@@ -117,7 +154,7 @@ impl Fake {
 }
 
 /// A session on the fake host, as `wb_overview` lists it.
-fn thread(id: &str, status: &str) -> Value {
+pub(crate) fn thread(id: &str, status: &str) -> Value {
     json!({
         "id": id, "projectId": "p1", "title": "Fix the build", "agent": "claude", "model": null,
         "permissionMode": "default", "via": "nexus", "status": status, "costUsd": 0.0, "nexusSessions": [],
@@ -145,8 +182,12 @@ fn answer(fake: &Fake, call: &str, args: &Value) -> Result<Value, String> {
     let Ok(mut host) = fake.host.lock() else {
         return Err("poisoned".into());
     };
+    host.calls.push(call.to_owned());
     match call {
-        "host_status" => Ok(json!({ "sessions": [] })),
+        "host_status" => Ok(json!({ "sessions": [], "holds": host.recovery_holds })),
+        "wb_threads" if std::mem::take(&mut host.refuse_threads_once) => Err("Could not read sessions yet.".into()),
+        "wb_threads" => Ok(json!(host.threads)),
+        "host_sign_in" => Ok(Value::Null),
         "wb_overview" => Ok(json!({
             "projects": [{ "id": "p1", "name": "api", "path": "/srv/api", "branch": "main", "addedAt": 1 }],
             "threads": host.threads, "agents": [], "persistent": true, "agentSubscriptions": false,
@@ -165,15 +206,42 @@ fn answer(fake: &Fake, call: &str, args: &Value) -> Result<Value, String> {
         }
         // The page before `beforeSeq` (the latest without it), `limit` events long, as nexus-workbench's `page.rs`.
         "wb_thread_page" => {
+            if let Some(thread) = args["threadId"].as_str()
+                && args["beforeSeq"].is_null()
+                && let Some(draft) = host.reply_drafts.get(thread)
+                && !host.withhold_reply_drafts
+                && let Some(client) = &host.client
+            {
+                let _ = client.send(json!({ "event": "wb:delta", "payload": draft }));
+            }
+            if args["beforeSeq"].is_null()
+                && let Some(thread) = args["threadId"].as_str()
+                && (args["limit"] == 1 || host.reply_drafts.contains_key(thread))
+            {
+                host.reply_refreshes.push(thread.into());
+            }
             let before = args["beforeSeq"].as_i64().unwrap_or(i64::MAX);
             let limit = args["limit"].as_u64().map_or(usize::MAX, |limit| limit as usize);
-            let below: Vec<Value> = host
+            if limit == 1
+                && args["beforeSeq"].is_null()
+                && host
+                    .reply_refresh_event
+                    .as_ref()
+                    .is_some_and(|event| event["threadId"] == args["threadId"])
+            {
+                let event = host.reply_refresh_event.take().expect("event in the latest page");
+                host.events.push(event);
+            }
+            // Only the page is copied: a long session's every page would otherwise copy the whole session.
+            let below: Vec<&Value> = host
                 .events
                 .iter()
                 .filter(|event| event["seq"].as_i64().unwrap_or(0) < before)
-                .cloned()
                 .collect();
-            let page = below[below.len().saturating_sub(limit)..].to_vec();
+            let page: Vec<Value> = below[below.len().saturating_sub(limit)..]
+                .iter()
+                .map(|event| (*event).clone())
+                .collect();
             let start = page.first().and_then(|first| first["seq"].as_i64()).unwrap_or(1);
             let more = start > 1;
             // The latest page carries the last commands report from before it.
@@ -191,8 +259,18 @@ fn answer(fake: &Fake, call: &str, args: &Value) -> Result<Value, String> {
                 .collect();
             Ok(json!({ "events": page, "carried": carried, "more": more }))
         }
+        "wb_thread_stream" => {
+            let messages = host
+                .reply_drafts
+                .get(args["threadId"].as_str().unwrap_or_default())
+                .into_iter()
+                .collect::<Vec<_>>();
+            Ok(json!({"more": false, "messages": messages}))
+        }
         "wb_thread_events" => {
             let after = args["afterSeq"].as_i64().unwrap_or(0);
+            let thread = args["threadId"].as_str().unwrap_or_default();
+            host.events_reads.push((thread.into(), after));
             Ok(Value::Array(
                 host.events
                     .iter()
@@ -312,6 +390,17 @@ fn answer(fake: &Fake, call: &str, args: &Value) -> Result<Value, String> {
             }
             Ok(saved.clone())
         }
+        "wb_schedule_pause" if host.no_schedule_pause => Err("Unknown command wb_schedule_pause.".into()),
+        "wb_schedule_pause" => {
+            let saved = host
+                .schedules
+                .iter_mut()
+                .find(|schedule| schedule["id"] == args["scheduleId"])
+                .ok_or("That schedule no longer exists.")?;
+            saved["enabled"] = json!(false);
+            saved["nextRunAt"] = Value::Null;
+            Ok(saved.clone())
+        }
         "wb_schedule_delete" => {
             let before = host.schedules.len();
             host.schedules.retain(|schedule| schedule["id"] != args["scheduleId"]);
@@ -327,6 +416,10 @@ fn answer(fake: &Fake, call: &str, args: &Value) -> Result<Value, String> {
         }
         // An older host: it does not know a project's pin and archive.
         "wb_project_update" => Err("Unknown command wb_project_update.".into()),
+        nexus_workbench::session_results::snapshot::CALL => {
+            host.result_reads += 1;
+            Err(format!("Unknown command {call}."))
+        }
         "wb_cloud_setup_retry" if !host.setup.is_empty() => {
             host.setup_retries += 1;
             Ok(host.setup[0].clone())
@@ -393,8 +486,21 @@ pub async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
                     held = Some(reply);
                     continue;
                 }
+                if call == "host_sign_in" && fake.hold_sign_in.swap(false, Ordering::SeqCst) {
+                    held = Some(reply);
+                    fake.sign_in_held.notify_one();
+                    continue;
+                }
+                if call == "wb_thread_events" && fake.late_events.swap(false, Ordering::SeqCst) {
+                    held = Some(reply);
+                    fake.events_held.notify_one();
+                    continue;
+                }
                 if ws.send(Message::text(reply.to_string())).await.is_err() {
                     return;
+                }
+                if call == "wb_thread_page" {
+                    fake.page_sent.notify_one();
                 }
             }
             () = fake.release.notified(), if held.is_some() => {
@@ -414,7 +520,7 @@ pub async fn serve(fake: Arc<Fake>, stream: tokio::io::DuplexStream) {
     }
 }
 
-struct FakeLink(Arc<Fake>);
+pub(crate) struct FakeLink(pub(crate) Arc<Fake>);
 
 impl Link for FakeLink {
     fn open(&self) -> BoxFuture<'_, Result<Opened, String>> {
@@ -468,9 +574,11 @@ pub fn machines(fake: &Arc<Fake>) -> Arc<Machines> {
     Machines::new(links, fast, tokio::runtime::Handle::current())
 }
 
-/// Waits up to five seconds for `done`.
+/// Waits for `done`. The limit is for a test that hangs, not for speed: the slowest of these takes over 4 s on a busy
+/// 4 vCPU runner.
 pub async fn until(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..500 {
+    let limit = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < limit {
         if done() {
             return;
         }
@@ -860,7 +968,9 @@ async fn a_repository_cloned_there_is_one_of_its_projects_at_once() {
     let failed = machines.clone_project("m1", "owner/missing", "/srv", "r3").await;
     assert_eq!(
         failed,
-        Err("Couldn't find the repository owner/missing on GitHub.".to_string())
+        Err(CallError::Refused(
+            "Couldn't find the repository owner/missing on GitHub.".to_string()
+        ))
     );
     machines.shutdown();
 }
@@ -881,15 +991,17 @@ fn a_hosts_clone_progress_reads_as_a_stage_and_a_percentage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_servers_answer_streams_until_its_text_lands() {
+    let machine = "streamed-server-answer";
     let fake = Fake::new(PROTOCOL);
+    let store = crate::stream::DraftStore::Machine(machine.into());
     let machines = machines(&fake);
     let mut changes = machines.subscribe();
-    machines.sync(&settings(&[("m1", "me@box")]));
+    machines.sync(&settings(&[(machine, "me@box")]));
     until("connected", || matches!(status(&machines), Status::Connected { .. })).await;
     fake.push_delta("t-stream", "a1", "Look", None);
     fake.push_delta("t-stream", "a1", "ing at it", Some(4));
     until("the streamed text", || {
-        crate::stream::text("t-stream").as_deref() == Some("Looking at it")
+        crate::stream::text(&store, "t-stream").as_deref() == Some("Looking at it")
     })
     .await;
     // A streamed piece only redraws: nothing is read again.
@@ -902,7 +1014,7 @@ async fn a_servers_answer_streams_until_its_text_lands() {
         "t-stream",
         json!({ "kind": "text", "id": "a1", "text": "Looking at it.", "parent": null }),
     );
-    until("the final text", || crate::stream::text("t-stream").is_none()).await;
+    until("the final text", || crate::stream::text(&store, "t-stream").is_none()).await;
     machines.shutdown();
 }
 
@@ -1124,15 +1236,7 @@ async fn lagging_gateway(total: i64, gateway: i64) -> (Arc<Machines>, Arc<Fake>)
     machines.with_server("m1", |server| {
         let followed = server.followed.entry("t1".into()).or_default();
         let held = (1..=gateway)
-            .map(|n| {
-                (
-                    n,
-                    n,
-                    WbEvent::Notice {
-                        text: format!("gateway {n}"),
-                    },
-                )
-            })
+            .map(|n| (n, n, WbEvent::notice(format!("gateway {n}"))))
             .collect();
         followed.take_page(held, false, false);
         followed.history = Some(history::HistoryRead::Kept);
@@ -1218,4 +1322,48 @@ async fn a_servers_run_end_is_the_app_tools_not_a_sessions_event() {
     until("connected", || matches!(status(&machines), Status::Connected { .. })).await;
     fake.push(nexus_workbench::app_socket::RUN_ENDED_EVENT, json!({"run": "run_9"}));
     until("the run's end", || machines.server_run_ended("run_9")).await;
+}
+
+/// A host newer than this build listed one project this build cannot read: the whole list read as empty, and every
+/// session left the sidebar.
+#[test]
+fn an_overview_entry_this_build_cannot_read_leaves_the_others_listed() {
+    let list = json!([
+        {"id": "p1", "name": "web", "path": "/w", "addedAt": 1},
+        {"id": 7},
+    ]);
+    let read: Vec<Project> = each_readable("m1", &list);
+    assert_eq!(
+        read.iter().map(|project| project.id.as_str()).collect::<Vec<_>>(),
+        ["p1"]
+    );
+    assert!(each_readable::<Project>("m1", &Value::Null).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_transcript_keeps_the_session_agents_compact_command_summary() {
+    let fake = Fake::new(PROTOCOL);
+    let mut summary = thread("t-summary", "running");
+    summary["agent"] = json!("codex");
+    fake.host.lock().unwrap().threads.push(summary);
+    let machines = machines(&fake);
+    machines.sync(&settings(&[("m-summary", "me@box")]));
+    until("Codex session", || machines.thread("m-summary", "t-summary").is_some()).await;
+    fake.push_event(
+        "t-summary",
+        json!({
+            "kind":"approval","requestId":"fixture","tool":"Bash",
+            "input":{"command":"make check","environmentId":"local"},"suggestions":[]
+        }),
+    );
+    until("approval", || {
+        machines
+            .transcript("m-summary", "t-summary", false)
+            .and_then(Result::ok)
+            .is_some_and(|log| log.last == 1)
+    })
+    .await;
+    let log = machines.transcript("m-summary", "t-summary", false).unwrap().unwrap();
+    assert!(matches!(&log.blocks[..], [crate::code::Block::Approval { summary, .. }] if summary == "make check"));
+    machines.shutdown();
 }

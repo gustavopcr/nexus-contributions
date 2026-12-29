@@ -1,6 +1,7 @@
 //! Links that leave the app for the operating system's handler.
 //!
-//! Every link the app hands to the OS goes through [`open`] or [`open_popup`]. Much of what the app shows comes from
+//! Every link the app hands to the OS goes through [`open`], [`open_popup`] or [`open_in_browser`]. The last one says
+//! whether the browser opened, for a page the person must reach. Much of what the app shows comes from
 //! outside it: a model's answer, a web page, a shared chat, a file or a Gateway answer. The OS opens any scheme it gets,
 //! so a `file:`, `search-ms:` or `smb:` link, a UNC path or another app's scheme would run on one click. Only the
 //! schemes below open. A refused link does what a dead link does: nothing. The log names its scheme, never the link.
@@ -8,10 +9,14 @@
 //! gpui-base's `TextView` opens a link itself when it has no handler, with no check. So a text view starts from
 //! [`text_view`], and a view that has its own handler replaces this one. A test below keeps every `open_url` call and
 //! every `TextView::new` in this module.
+//!
+//! gpui-base's `TextView` also loads a picture itself, from any host. The views here load none (`remote_picture.rs`).
 
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::{App, ClickEvent, ElementId, Entity, ImageSource, MouseButton, SharedString, Window};
 use std::sync::Arc;
+
+use crate::remote_picture;
 
 /// What a link may open: a web page or a new mail.
 pub const LINK: &[&str] = &["http", "https", "mailto"];
@@ -80,20 +85,90 @@ fn open_with(link: &str, schemes: &[&str], cx: &App) {
     }
 }
 
+/// How opening a page in the browser went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opened {
+    Yes,
+    /// It did not open: a short reason for the log, never the link. The screen says one plain sentence of its own.
+    Failed(String),
+}
+
+/// What opens a page and says whether it worked. The app installs the system's ([`Opener::system`]); a test installs
+/// its own. Without one (a GPUI test), pages go to the test platform, as [`open`]'s links do, and count as opened.
+#[derive(Clone)]
+pub struct Opener(pub OpenFn);
+
+/// Opens a link; the error is a short reason for the log.
+pub type OpenFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+impl gpui_kit::Global for Opener {}
+
+impl Opener {
+    /// `open`, `xdg-open` or ShellExecuteW, with their result (`system_opener.rs`). Native only: in the browser no
+    /// `Opener` is installed, so [`open_in_browser`] opens the page with `open_url`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn system() -> Opener {
+        Opener(Arc::new(crate::system_opener::open))
+    }
+}
+
+/// Open a web page the person must reach, such as a sign-in's approval page, and say whether it opened. Its screen
+/// shows the link to copy either way, and says so when it did not open. `http` and `https` only.
+pub fn open_in_browser(link: &str, cx: &App) -> gpui_kit::Task<Opened> {
+    let url = match checked(link, POPUP) {
+        Ok(url) => url,
+        Err(refused) => {
+            eprintln!("nexus-desktop-gpui: a link was refused: {refused}");
+            return gpui_kit::Task::ready(Opened::Failed(format!("the link was refused: {refused}")));
+        }
+    };
+    let Some(opener) = cx.try_global::<Opener>().cloned() else {
+        cx.open_url(url.as_str());
+        return gpui_kit::Task::ready(Opened::Yes);
+    };
+    cx.background_executor().spawn(async move {
+        match (opener.0)(url.as_str()) {
+            Ok(()) => Opened::Yes,
+            Err(reason) => {
+                eprintln!("nexus-desktop-gpui: the browser did not open: {reason}");
+                Opened::Failed(reason)
+            }
+        }
+    })
+}
+
 /// A text view whose links open through [`open`]. It opens on the clicks gpui-base's own fallback opens on: a left
-/// or middle click, a key, or a tap that is not a long press.
+/// or middle click, a key, or a tap that is not a long press. It loads no picture: one on the web draws as a link that
+/// names its host. A view with extensions of its own starts them from [`remote_picture::extensions`], or it has no link.
 pub fn text_view(state: &Entity<TextViewState>) -> TextView {
-    TextView::new(state).on_link_click(open_clicked_link)
+    without_pictures(TextView::new(state))
 }
 
-/// Selectable Markdown for messages from other sessions. Embedded images never load automatically.
+/// Selectable Markdown for messages from other sessions. No picture draws, not even one the message carries.
 pub fn message_markdown(id: impl Into<ElementId>, source: SharedString) -> TextView {
-    TextView::markdown(id, source)
-        .on_link_click(open_clicked_link)
-        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+    without_pictures(TextView::markdown(id, source)).image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
 }
 
-fn open_clicked_link(href: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut App) {
+/// HTML from inside a text view's Markdown, under the same rules.
+pub(crate) fn html_view(id: impl Into<ElementId>, html: SharedString) -> TextView {
+    without_pictures(TextView::html(id, html)).selectable(true)
+}
+
+fn without_pictures(view: TextView) -> TextView {
+    view.on_link_click(open_clicked_link)
+        .image_source(remote_picture::source)
+        .markdown_extensions(remote_picture::extensions())
+}
+
+fn open_clicked_link(href: &SharedString, event: &ClickEvent, window: &mut Window, cx: &mut App) {
+    if opens(event) && crate::cited_answers::follow(href, window, cx) {
+        return;
+    }
+    open_clicked(href, event, cx);
+}
+
+/// Open the link a click is on, if it is a click that opens one.
+pub(crate) fn open_clicked(href: &str, event: &ClickEvent, cx: &App) {
     if opens(event) {
         open(href, cx);
     }

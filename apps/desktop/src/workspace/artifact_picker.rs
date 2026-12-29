@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -235,7 +234,7 @@ impl Workspace {
                         dest: Dest::Chat(session.id.clone()),
                         title: session.title.clone().into(),
                         icon: Lucide::MessageSquare,
-                        meta: "Chat".into(),
+                        meta: "Session".into(),
                     },
                 )
             })
@@ -380,6 +379,7 @@ impl Workspace {
                     },
                     cx,
                 );
+                this.held_send_attached(problem.is_some(), cx);
                 let unread = (!unread.is_empty()).then(|| {
                     format!(
                         "Nexus could not attach the source of {}, so the agent gets its reference only.",
@@ -556,7 +556,7 @@ impl Workspace {
                     if rows.is_empty() {
                         quiet(
                             if picker.query.is_empty() {
-                                "Nothing here yet. Pages and shared chats show here."
+                                "Nothing here yet. Pages and shared sessions show here."
                             } else {
                                 "No artifact matches this search."
                             },
@@ -627,7 +627,7 @@ impl Workspace {
             });
         v_flex()
             .child(self.picker_header("Add artifacts", palette, cx))
-            .child(sub("Choose pages and shared chats for the agent to read.", palette))
+            .child(sub("Choose pages and shared sessions for the agent to read.", palette))
             .child(search_field(&picker.search, palette))
             .child(tabs)
             .child(list)
@@ -755,7 +755,7 @@ impl Workspace {
             )
             .child(
                 super::share_ui::icon_button("artifact-picker-close", Lucide::X, palette)
-                    .tooltip(|window, cx| Tooltip::new("Close  Esc").build(window, cx))
+                    .aria_label("Close")
                     .on_click(cx.listener(|this, _, window, cx| this.close_artifact_picker(window, cx))),
             )
     }

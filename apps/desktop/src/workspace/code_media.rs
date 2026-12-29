@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -17,6 +16,7 @@ use super::code_dock::text_button;
 use super::{View, Workspace, glyph};
 use crate::code::Block;
 use crate::code_media::{self, Media, Source, ToolImage};
+use crate::models::code_blocks::ToolImageExt as _;
 use crate::palette::Palette;
 
 /// An answer's image: at most this wide and high (`.wb-media`, `.wb-media-frame img`).
@@ -101,7 +101,7 @@ impl Workspace {
             palette,
             Rc::new(move |index, _, cx| {
                 let _ = workspace.update(cx, |this, cx| {
-                    let attachments: Vec<_> = open.iter().map(ToolImage::attachment).collect();
+                    let attachments: Vec<_> = open.iter().map(|image| image.attachment()).collect();
                     this.open_image(&attachments, index, cx);
                 });
             }),
@@ -207,7 +207,7 @@ fn user_images(
                 .bg(palette.bubble)
                 .cursor_pointer()
                 .hover(|style| style.border_color(palette.faint))
-                .tooltip(|window, cx| Tooltip::new("Open full size").build(window, cx))
+                .aria_label("Open full size")
                 .child(
                     img(ImageSource::Image(image.image.clone()))
                         .size_full()
@@ -276,7 +276,7 @@ fn tool_images(ix: usize, images: Vec<ToolImage>, palette: Palette, cx: &mut Con
                         .object_fit(ObjectFit::Cover),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let attachments: Vec<_> = all.iter().map(ToolImage::attachment).collect();
+                    let attachments: Vec<_> = all.iter().map(|image| image.attachment()).collect();
                     this.open_image(&attachments, n, cx);
                 }))
         }))

@@ -155,6 +155,14 @@ impl Workbench {
         Ok(report)
     }
 
+    pub(crate) fn account_known_signed_out(&self, agent: SessionAgent, account: &Option<String>) -> bool {
+        self.inner.usage.state().plans.iter().any(|plan| {
+            plan.agent == agent
+                && plan.account == *account
+                && plan.no_reading == Some(crate::plans::NoReading::SignedOut)
+        })
+    }
+
     fn build_usage_report(
         &self,
         agent: Option<SessionAgent>,
@@ -200,6 +208,20 @@ impl Workbench {
             report.add_note(failure.note());
         }
         Ok(report)
+    }
+
+    /// When the 5-hour window of a plan account ends, as last read, in epoch milliseconds.
+    pub(crate) fn session_window_resets(&self, agent: SessionAgent, account: &Option<String>) -> Option<i64> {
+        let state = self.inner.usage.state();
+        let readings = state.book.readings(&state.plans);
+        readings
+            .iter()
+            .find(|reading| reading.plan.agent == agent && reading.plan.account == *account)?
+            .limits
+            .iter()
+            .find(|limit| limit.limit.label == "Session")?
+            .limit
+            .resets_at
     }
 
     fn plan_stops(&self, threads: &[ThreadRecord], now: DateTime<Utc>) -> Result<Stops> {
@@ -334,7 +356,7 @@ impl Workbench {
         };
         state.report_read = Some(read.clone());
         let workbench = self.clone();
-        tokio::spawn(async move {
+        nexus_task::spawn(async move {
             workbench.complete_report_read(deadline).await;
             finished.send_replace(());
         });

@@ -9,7 +9,6 @@ use crate::workspace::glyph;
 use crate::workspace::share_ui::{blocked_row_end, card_shadow, checkbox, icon_button, ring, secondary};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 
 const WIDTH: f32 = 480.;
@@ -122,12 +121,11 @@ impl ChatShare {
                         .text_size(px(16.))
                         .line_height(px(24.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("Share chat"),
+                        .child("Share session"),
                 )
                 .child(
                     icon_button("share-close", Lucide::X, palette)
                         .aria_label("Close")
-                        .tooltip(|window, cx| Tooltip::new("Close  Esc").build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 ),
         );
@@ -185,11 +183,9 @@ impl ChatShare {
                             .text_color(palette.destructive)
                             .line_height(px(20.))
                             .child(glyph(Lucide::CircleX, palette.destructive).size(px(14.)).mt(px(3.)))
-                            .child(
-                                self.problem.clone().unwrap_or_else(|| {
-                                    "Couldn't load sharing for this chat. Nothing was changed.".into()
-                                }),
-                            ),
+                            .child(self.problem.clone().unwrap_or_else(|| {
+                                "Couldn't load sharing for this session. Nothing was changed.".into()
+                            })),
                     )
                     .child(
                         secondary("share-retry", Some(Lucide::RotateCcw), "Retry", palette)
@@ -582,7 +578,6 @@ impl ChatShare {
                 .child(
                     icon_button("share-back", Lucide::ArrowLeft, palette)
                         .aria_label("Back to sharing")
-                        .tooltip(|window, cx| Tooltip::new("Back to sharing").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.history = false;
                             this.confirm_revoke = None;
@@ -600,7 +595,6 @@ impl ChatShare {
                 .child(
                     icon_button("share-history-close", Lucide::X, palette)
                         .aria_label("Close")
-                        .tooltip(|window, cx| Tooltip::new("Close  Esc").build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                 ),
         );
@@ -615,12 +609,17 @@ impl ChatShare {
                 let email = word(person, "email");
                 let note = person["message"]
                     .as_str()
-                    .unwrap_or("Asked to open this chat")
+                    .unwrap_or("Asked to open this session")
                     .to_string();
                 page = page.child(
-                    history_row(Lucide::User, format!("{email} asked to open this chat"), note, palette)
-                        .child(self.access_button("deny", "Deny", false, &email, palette, cx))
-                        .child(self.access_button("grant", "Approve", true, &email, palette, cx)),
+                    history_row(
+                        Lucide::User,
+                        format!("{email} asked to open this session"),
+                        note,
+                        palette,
+                    )
+                    .child(self.access_button("deny", "Deny", false, &email, palette, cx))
+                    .child(self.access_button("grant", "Approve", true, &email, palette, cx)),
                 );
             }
         }
@@ -723,7 +722,7 @@ impl ChatShare {
         for person in readers {
             let email = word(person, "email");
             page = page.child(
-                history_row(Lucide::User, email.clone(), "Can open this chat".into(), palette)
+                history_row(Lucide::User, email.clone(), "Can open this session".into(), palette)
                     .child(self.access_button("remove", "Remove", false, &email, palette, cx)),
             );
         }

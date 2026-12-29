@@ -11,7 +11,9 @@
 //! fixed-height groups it sits in read the same height in the same frame.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use web_time::Instant;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -218,6 +220,13 @@ impl RowExits {
     pub fn frame(&self, id: &str, now: Instant, reduced: bool) -> Option<Frame> {
         let frame = self.rows.get(id)?.frame(now, reduced);
         (frame.leaving || frame.moving).then_some(frame)
+    }
+
+    /// Whether session `id`'s row is on its way out, or folded: a count and a list of sessions leave it out.
+    pub fn leaving(&self, id: &str) -> bool {
+        self.rows
+            .get(id)
+            .is_some_and(|exit| matches!(exit.motion, Motion::Leaving { .. }))
     }
 
     /// The combined height of the rows, including captions, as leaving rows fold.

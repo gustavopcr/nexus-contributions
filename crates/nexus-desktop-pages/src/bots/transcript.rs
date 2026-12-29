@@ -5,26 +5,26 @@
 //! for an older run not read yet. A run the person may not read (a company bot's, one on a computer, one with history
 //! off) shows its outcome line instead, and why its steps are hidden (design "Bot chat: runs you can't read").
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast as mdast};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use nexus_client::bot_conversation::LegacyReason;
 use nexus_client::bot_sessions::RunCard;
 use nexus_client::bots::BotOwnerKind;
 use nexus_desktop_code_view::transcript_parts::render_receipt;
 use nexus_desktop_composer::transcript::{
-    self, Message, MessageSlots, RowIds, RowState, TranscriptHost, TranscriptList,
+    self, Message, MessageSlots, NoFiles, RowIds, RowState, TranscriptHost, TranscriptList,
 };
 use nexus_desktop_composer::{row_ids, transcript_lines};
 use nexus_desktop_core::chat_width::GUTTERS;
 use nexus_desktop_models::bots::runs::{RunLog, run_session};
-use nexus_desktop_models::bots_run_state::{Act, Line, Note, Place, Standing, due_ms, stand};
+use nexus_desktop_models::bots_run_state::{Act, Line, Note, Place, Standing, due_ms, in_conversation, stand};
 use nexus_desktop_models::code_blocks::Block;
 use nexus_desktop_services::clock::now_ms;
 use nexus_desktop_sessions::now_line;
@@ -32,25 +32,16 @@ use nexus_desktop_sessions::transcript_reading::Receipt;
 use nexus_desktop_ui::buttons::ghost_button;
 use nexus_desktop_ui::motion;
 use nexus_workbench::event::SessionAgent;
+use nexus_workbench::plans::PlanUsage;
 
 use super::BotPage;
 use super::closed_line::closed_line;
-use super::run_blocks::{ChatBlocks, chat_blocks, ms};
+use super::conv_blocks;
+use super::conv_rows::said;
+use super::run_blocks::{ChatBlocks, ms};
+use super::who_pays::PlanFix;
 use crate::palette::Palette;
 use crate::ui;
-
-/// A bot's answers name no file of this computer: no file chips.
-pub struct NoFiles;
-
-impl MarkdownPlugin for NoFiles {
-    fn name(&self) -> &str {
-        "bot-no-files"
-    }
-
-    fn parse(&self, _: &mdast::Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
-        None
-    }
-}
 
 /// What the chat draws: its blocks and runs, the rows' open states, the list, and the answers' text views.
 #[derive(Default)]
@@ -63,6 +54,12 @@ pub(super) struct BotChat {
     agent: Option<SessionAgent>,
     /// The runs the person asked to show, and when the chat saw Gateway refuse each.
     asked: HashMap<String, Option<Instant>>,
+    /// The folds of quiet turns the person opened, by their first run.
+    pub(super) folds: HashSet<String>,
+    /// The events whose payload the person opened, by run.
+    pub(super) payloads: HashSet<String>,
+    /// The number of the first row, which draws with room above it.
+    first: Option<i64>,
 }
 
 /// "Show this run" on a run's foot (design board M1).
@@ -98,6 +95,14 @@ struct Foot {
     closed: Option<String>,
     /// Gateway refused it just now, at the person's ask: the reason rises into place.
     arriving: bool,
+    /// Where the next runs change model after this finished run. The run at work has its marks after its live line.
+    marks: Vec<String>,
+    /// A conversation's turn the bot ended with nothing to say: why, or "" when it did not say.
+    quiet: Option<String>,
+    /// Where else the bot's answer went.
+    posted: Vec<String>,
+    /// Why a conversation bot's run ran on its own session.
+    legacy: Option<LegacyReason>,
 }
 
 /// The line of the run at work, at the chat's end.
@@ -109,8 +114,15 @@ struct Live {
 }
 
 impl TranscriptHost for BotPage {
+    /// A bot's answers name no file of this computer: no file chips.
     type Files = NoFiles;
     const IDS: RowIds = row_ids!("bot");
+
+    /// With its artifacts as chips.
+    fn sent(&self, text: &str, palette: Palette) -> AnyElement {
+        nexus_desktop_composer::user_message::user_prompt(text.to_string(), Vec::new(), None, palette, None, None)
+            .into_any_element()
+    }
 
     fn blocks(&self) -> &[Block] {
         &self.transcript.chat.blocks
@@ -141,17 +153,28 @@ impl TranscriptHost for BotPage {
         self.transcript.agent.unwrap_or(SessionAgent::Claude)
     }
 
+    fn key(&self, ix: usize) -> i64 {
+        self.transcript.chat.key(ix)
+    }
+
     fn running(&self, ix: usize) -> bool {
         self.transcript.chat.segment(ix).is_some_and(|segment| segment.live)
     }
 
     /// A run's foot under its last row: it changes the row's height as the run's state does.
     fn extra(&self, ix: usize, cx: &App) -> u64 {
-        let Some(foot) = self.foot_at(ix, cx) else {
+        let head = self.transcript.chat.head(ix);
+        let foot = self.foot_at(ix, cx);
+        if head.is_none() && foot.is_none() {
             return 0;
-        };
+        }
         let mut hasher = DefaultHasher::new();
         foot.hash(&mut hasher);
+        head.hash(&mut hasher);
+        // An event's payload opens without changing its blocks.
+        if let Some(conv_blocks::Head::Event(event)) = head {
+            self.transcript.payloads.contains(&event.run).hash(&mut hasher);
+        }
         hasher.finish()
     }
 
@@ -172,25 +195,47 @@ impl BotPage {
     /// Where `card`'s run stands now. None while the bot is not known.
     pub(super) fn standing(&self, card: &RunCard, cx: &App) -> Option<Standing> {
         let bots = self.bots.read(cx);
-        let cards = &bots.chat(&self.id).ready()?.cards;
-        let read = matches!(bots.run_log(&card.run.id), RunLog::Read(read) if !read.events.is_empty());
-        Some(stand(bots.bot(&self.id)?, card, cards, read, now_ms()))
+        let chat = bots.chat(&self.id).ready()?;
+        let standing = stand(bots.bot(&self.id)?, card, &chat.cards, self.read(card, cx), now_ms());
+        let conversation = chat
+            .session
+            .conversation
+            .as_ref()
+            .filter(|_| bots.is_conversation(&self.id));
+        Some(in_conversation(standing, card, conversation))
+    }
+
+    /// Whether what `card`'s run did shows in the chat: its own session's steps, or its turn's part of the conversation.
+    /// Its outcome line would then say the answer twice.
+    fn read(&self, card: &RunCard, cx: &App) -> bool {
+        let bots = self.bots.read(cx);
+        matches!(bots.run_log(&card.run.id), RunLog::Read(read) if !read.events.is_empty())
+            || !bots.turn_events(&self.id, &card.run.id).is_empty()
     }
 
     /// Bring the chat's blocks, text views and list up to date with the cards and what was read of each run.
     pub(super) fn sync_transcript(&mut self, palette: Palette, cx: &mut Context<Self>) {
         let bots = self.bots.read(cx);
-        let cards = bots
+        let (cards, older) = bots
             .chat(&self.id)
             .ready()
-            .map(|chat| chat.cards.clone())
+            .map(|chat| (chat.cards.clone(), chat.older.count))
             .unwrap_or_default();
         let agent = bots.bot(&self.id).and_then(|bot| SessionAgent::parse(&bot.agent));
         let shown = |card: &RunCard| {
             self.standing(card, cx)
                 .is_none_or(|standing| standing.place == Place::Chat)
         };
-        let fresh = chat_blocks(&cards, shown, |run| bots.run_log(run));
+        let opened = &self.transcript.folds;
+        let fresh = conv_blocks::blocks(
+            bots.is_conversation(&self.id),
+            &cards,
+            older,
+            shown,
+            |run| bots.run_log(run),
+            |card| bots.turn_events(&self.id, &card.run.id),
+            |key| opened.contains(key),
+        );
         let chat = &mut self.transcript;
         chat.agent = agent;
         for (run, refused) in chat.asked.iter_mut() {
@@ -217,12 +262,44 @@ impl BotPage {
             let mut hasher = DefaultHasher::new();
             (
                 self.live(cx).map(|live| (live.run, live.starting)),
+                self.live_marks(cx),
                 f32::from(self.dock_height.room()).to_bits(),
             )
                 .hash(&mut hasher);
             hasher.finish()
         };
         transcript::sync(self, palette, tail, cx);
+        self.measure_old_first();
+        self.load_older_at_top(cx);
+    }
+
+    /// Older runs came in above the first row: it loses the room above it, so the list measures it again.
+    fn measure_old_first(&mut self) {
+        let chat = &mut self.transcript;
+        let first = (!chat.chat.blocks.is_empty()).then(|| chat.chat.key(0));
+        if first == chat.first {
+            return;
+        }
+        let old = std::mem::replace(&mut chat.first, first);
+        if let Some(ix) = old.and_then(|old| (0..chat.chat.blocks.len()).find(|&ix| chat.chat.key(ix) == old)) {
+            chat.list.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    /// The person reached the chat's first row: ask for the runs before it, when Gateway may hold older ones.
+    fn load_older_at_top(&self, cx: &mut Context<Self>) {
+        let list = &self.transcript.list.list;
+        let laid_out = list.viewport_bounds().size.height > px(0.);
+        let wanted = self
+            .bots
+            .read(cx)
+            .chat(&self.id)
+            .ready()
+            .is_some_and(|chat| chat.older.wanted());
+        if laid_out && wanted && list.logical_scroll_top().item_ix == 0 {
+            let (bots, id) = (self.bots.clone(), self.id.clone());
+            cx.defer(move |cx| bots.update(cx, |bots, cx| bots.load_older(&id, cx)));
+        }
     }
 
     /// One item of the chat's list in the session's column: a block's row with its run's foot under the last, or the
@@ -245,13 +322,20 @@ impl BotPage {
             .map(|(place, _)| place.clone());
         let column = match place {
             Some(place) => {
-                let row = transcript::item(self, ix, &place, p, cx);
+                let row = match self.transcript.chat.head(ix).cloned() {
+                    Some(head) => self.conv_row(&head, p, cx),
+                    None => transcript::item(self, ix, &place, p, cx),
+                };
                 let foot = self.foot_at(ix, cx).map(|foot| self.render_foot(foot, p, cx));
                 column.child(row).children(foot)
             }
-            None => column
-                .children(self.render_live(p, cx))
-                .child(div().h(self.dock_height.room() + px(20.)).flex_none()),
+            None => {
+                let (run, marks) = self.live_marks(cx);
+                column
+                    .children(self.render_live(p, cx))
+                    .children(render_marks(&run, marks, p))
+                    .child(div().h(self.dock_height.room() + px(20.)).flex_none())
+            }
         };
         // The list lays each item out as a root, where auto margins do nothing: the column centres in a full-width
         // parent, as the session's rows do.
@@ -260,12 +344,13 @@ impl BotPage {
 
     /// The foot of the run whose last row is `ix`. None when there is nothing to say or do.
     fn foot_at(&self, ix: usize, cx: &App) -> Option<Foot> {
-        let run = &self.transcript.chat.foot(ix)?.run;
+        let segment = self.transcript.chat.foot(ix)?;
+        let run = &segment.run;
         let bots = self.bots.read(cx);
         let cards = &bots.chat(&self.id).ready()?.cards;
         let card = cards.iter().find(|card| card.run.id == *run)?;
         let log = bots.run_log(run);
-        let read = matches!(log, RunLog::Read(read) if !read.events.is_empty());
+        let read = self.read(card, cx);
         // The turn's own row says "Stopped" for a run the person ended.
         let note = match self.standing(card, cx)?.line {
             Line::Note(note) if !log.stopped() => Some(note),
@@ -299,12 +384,24 @@ impl BotPage {
                 _ => None,
             },
             arriving,
+            marks: if live {
+                Vec::new()
+            } else {
+                self.model_marks_after(run, cx)
+            },
+            quiet: segment.quiet.clone(),
+            posted: segment.posted.clone(),
+            legacy: segment.legacy,
         };
-        let empty = !foot.read_only
+        let empty = foot.quiet.is_none()
+            && foot.posted.is_empty()
+            && foot.legacy.is_none()
+            && !foot.read_only
             && foot.answer.is_none()
             && foot.note.is_none()
             && foot.closed.is_none()
-            && foot.show == Show::Hidden;
+            && foot.show == Show::Hidden
+            && foot.marks.is_empty();
         (!empty).then_some(foot)
     }
 
@@ -363,11 +460,15 @@ impl BotPage {
                 .children(show)
         });
         let note = foot.note.map(|note| self.render_note(&run, note, p, cx));
+        let marks = render_marks(&run, foot.marks, p);
+        let lines = BotPage::turn_lines(&run, foot.quiet.as_deref(), &foot.posted, foot.legacy, p, cx);
+        let only_lines = foot.answer.is_none() && note.is_none() && closed.is_none() && row.is_none();
         v_flex()
             .debug_selector(move || format!("bot-run-foot-{run}"))
             .w_full()
-            .pt(px(10.))
+            .when(!only_lines, |foot| foot.pt(px(10.)))
             .gap(px(4.))
+            .children(lines)
             .children(
                 foot.answer
                     .map(|line| div().text_size(px(13.5)).text_color(p.foreground).child(line)),
@@ -375,7 +476,27 @@ impl BotPage {
             .children(note)
             .children(closed)
             .children(row)
+            .children(marks)
             .into_any_element()
+    }
+
+    /// The marks after the chat's last run while it is queued or at work: they sit under its live line.
+    fn live_marks(&self, cx: &App) -> (String, Vec<String>) {
+        let Some(segment) = self.transcript.chat.segments.last() else {
+            return (String::new(), Vec::new());
+        };
+        let bots = self.bots.read(cx);
+        let live = bots
+            .chat(&self.id)
+            .ready()
+            .and_then(|chat| chat.cards.iter().find(|card| card.run.id == segment.run))
+            .is_some_and(live_status);
+        let marks = if live {
+            self.model_marks_after(&segment.run, cx)
+        } else {
+            Vec::new()
+        };
+        (segment.run.clone(), marks)
     }
 
     /// What happened to a run, or what it waits for, with the one thing to do about it.
@@ -385,15 +506,25 @@ impl BotPage {
         } else {
             (Lucide::Clock, p.faint)
         };
-        let act = note.act.filter(|act| self.offers(*act, run, cx)).map(|act| {
-            let (id, label) = match act {
-                Act::TakeBack => ("bot-run-take-back", "Take back"),
-                Act::SendAgain => ("bot-run-send-again", "Send again"),
-            };
-            let target = run.to_string();
-            ghost_button(SharedString::from(format!("{id}-{run}")), label, p)
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |this, _, _, cx| this.act(act, &target, cx)))
+        let act = note.act.filter(|act| self.offers(*act, run, cx));
+        let (press, detail) = match act {
+            Some(act) => self.press(act, note.detail, cx),
+            None => (None, note.detail),
+        };
+        let act = press.map(|press| {
+            let (id, label) = press.words();
+            let button =
+                ghost_button(SharedString::from(format!("{id}-{run}")), label, p).debug_selector(move || id.into());
+            match press {
+                // Its approval waits in the browser: the button stays, greyed, until the person approves.
+                Press::Waiting => button.opacity(nexus_desktop_ui::menu::UNAVAILABLE),
+                press => {
+                    let target = run.to_string();
+                    button.on_click(
+                        cx.listener(move |this, _, window, cx| this.press_note(press.clone(), &target, window, cx)),
+                    )
+                }
+            }
         });
         h_flex()
             .debug_selector(|| "bot-run-note".into())
@@ -406,8 +537,8 @@ impl BotPage {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
-                    .child(div().text_color(p.foreground).child(note.title))
-                    .children(note.detail.map(|line| div().text_color(p.muted).child(line))),
+                    .child(div().text_color(p.foreground).child(said(&note.title)))
+                    .children(detail.map(|line| div().text_color(p.muted).child(said(&line)))),
             )
             .children(act)
             .into_any_element()
@@ -419,10 +550,64 @@ impl BotPage {
         match act {
             Act::TakeBack => bots.takes_back() && !bots.taking_back(run),
             Act::SendAgain => self.composing(cx).ready,
+            Act::SwitchAccount | Act::Connect => true,
+            // Only where the strip lets the person pick the plan.
+            Act::UsePlan => bots
+                .bot(&self.id)
+                .and_then(|bot| self.pay_strip(bot, cx))
+                .is_some_and(|strip| strip.locked.is_none()),
         }
     }
 
-    fn act(&mut self, act: Act, run: &str, cx: &mut Context<Self>) {
+    /// The note's button for `act`, and its detail line. Connect and Use Claude plan read the login the bot's run takes:
+    /// Set up in place while it has no cloud approval, Sign in with no Claude login here (boards N2 and N3).
+    fn press(&self, act: Act, detail: Option<String>, cx: &App) -> (Option<Press>, Option<String>) {
+        let fix = match act {
+            Act::Connect | Act::UsePlan => self.plan_fix(cx),
+            _ => return (Some(Press::Act(act)), detail),
+        };
+        let waiting = Some("Approve in your browser…".to_string());
+        match (act, fix) {
+            (_, PlanFix::SignIn) => (Some(Press::SignIn), detail),
+            (_, PlanFix::SettingUp) => (Some(Press::Waiting), waiting),
+            (Act::Connect, PlanFix::SetUp { login, name }) => (
+                Some(Press::SetUp(login)),
+                Some(format!(
+                    "{name} is not set up on Cloud. Or change who pays in the gauge."
+                )),
+            ),
+            (Act::Connect, PlanFix::Ready(_)) => (None, Some("It starts on your Claude plan soon.".into())),
+            (_, PlanFix::SetUp { login, name }) => (
+                Some(Press::SetUp(login)),
+                Some(join(
+                    detail,
+                    format!("Set up {name} on Cloud to run it on your Claude plan."),
+                )),
+            ),
+            (_, PlanFix::Ready(name)) => (
+                Some(Press::Act(act)),
+                Some(join(detail, format!("Your Claude plan ({name}) can run it now."))),
+            ),
+            (_, PlanFix::Unread) => (Some(Press::Act(act)), detail),
+        }
+    }
+
+    fn press_note(&mut self, press: Press, run: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match press {
+            Press::Act(act) => self.act(act, run, window, cx),
+            Press::SetUp(login) => self.set_up_login(login, window, cx),
+            Press::SignIn => self.open_page(crate::PageId::Agents, window, cx),
+            Press::Waiting => {}
+        }
+    }
+
+    fn act(&mut self, act: Act, run: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match act {
+            Act::SwitchAccount => return self.open_accounts(window, cx),
+            Act::Connect => return self.open_page(crate::PageId::Cloud, window, cx),
+            Act::UsePlan => return self.use_plan(cx),
+            Act::TakeBack | Act::SendAgain => {}
+        }
         let id = self.id.clone();
         self.bots.update(cx, |bots, cx| match act {
             Act::TakeBack => bots.take_back(&id, run, false, cx),
@@ -438,6 +623,7 @@ impl BotPage {
                     let _ = bots.send(&id, &text, cx);
                 }
             }
+            Act::SwitchAccount | Act::Connect | Act::UsePlan => {}
         });
     }
 
@@ -493,12 +679,65 @@ impl BotPage {
     }
 }
 
+/// The session's divider with "Next runs use …", 16 px under what comes before it (design board C3). It fades in over
+/// `motion::fade_in` when the pick lands.
+fn render_marks(run: &str, marks: Vec<String>, p: Palette) -> Vec<AnyElement> {
+    marks
+        .into_iter()
+        .enumerate()
+        .map(|(ix, words)| {
+            let id = SharedString::from(format!("bot-model-mark-{run}-{ix}"));
+            let row = div()
+                .debug_selector(|| "bot-model-mark".into())
+                .w_full()
+                .pt(px(10.))
+                .child(transcript_lines::notice_row(ix, words, p));
+            motion::fade_in(row, id).into_any_element()
+        })
+        .collect()
+}
+
+/// What a run note's button does.
+#[derive(Clone)]
+enum Press {
+    Act(Act),
+    /// Ask for the login's cloud approval in the browser.
+    SetUp(PlanUsage),
+    /// No Claude login here: Settings › Agents, where one signs in.
+    SignIn,
+    /// The approval waits in the browser: the button greys out.
+    Waiting,
+}
+
+impl Press {
+    /// The button's selector and its label.
+    fn words(&self) -> (&'static str, &'static str) {
+        match self {
+            Press::Act(Act::TakeBack) => ("bot-run-take-back", "Take back"),
+            Press::Act(Act::SendAgain) => ("bot-run-send-again", "Send again"),
+            Press::Act(Act::SwitchAccount) => ("bot-run-switch-account", "Switch account"),
+            Press::Act(Act::Connect) => ("bot-run-connect", "Connect"),
+            Press::Act(Act::UsePlan) => ("bot-run-use-plan", "Use Claude plan"),
+            Press::SetUp(_) | Press::Waiting => ("bot-run-set-up", "Set up"),
+            Press::SignIn => ("bot-run-sign-in", "Sign in"),
+        }
+    }
+}
+
+/// A note's detail with one more sentence after it.
+fn join(detail: Option<String>, more: String) -> String {
+    match detail {
+        Some(detail) => format!("{detail} {more}"),
+        None => more,
+    }
+}
+
 fn live_status(card: &RunCard) -> bool {
     nexus_desktop_models::bots::chat::live(card.run.status)
 }
 
 /// The moment `at` (ms since 1970), on this computer's clock.
-fn ago(at: i64) -> Instant {
+pub(super) fn ago(at: i64) -> Instant {
     let ago = Duration::from_millis((now_ms() - at).max(0) as u64);
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
 }

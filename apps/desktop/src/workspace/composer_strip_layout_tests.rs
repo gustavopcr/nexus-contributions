@@ -58,10 +58,7 @@ fn the_classic_composer_keeps_its_toolbar(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("composer-input").is_some(), "the text shows");
     assert!(cx.debug_bounds("composer-line").is_none(), "no one-line box");
     assert!(cx.debug_bounds("composer-strip").is_none(), "no strip under the box");
-    assert!(
-        cx.debug_bounds("launch-account").is_some(),
-        "the plan chip is in the toolbar"
-    );
+    assert!(cx.debug_bounds("gauge").is_some(), "the gauge is in the toolbar");
     crate::paths::set_minimal_composer_in_memory(true);
 }
 
@@ -174,6 +171,7 @@ fn a_crowded_strip_drops_the_machine_name_first(cx: &mut TestAppContext) {
 fn a_strip_with_room_keeps_the_section_named(cx: &mut TestAppContext) {
     let _agents = crate::code_run::fixture_agents(Vec::new());
     crate::paths::set_minimal_composer_in_memory(true);
+    crate::paths::set_new_session_section_in_memory(true);
     let (host, cx) = home(cx);
     let workspace = host.read_with(cx, |host, _| host.workspace.clone());
     workspace.update(cx, |workspace, _| {
@@ -191,11 +189,19 @@ fn a_strip_with_room_keeps_the_section_named(cx: &mut TestAppContext) {
             bounds(cx, "launch-local-machine").size.width,
         )
     };
-    // Room for one more name: the section keeps its own, the machine is its icon.
-    draw_at(&host, 590., cx);
-    let (section, machine) = widths(cx);
-    assert!(section > px(28.5), "the section is named ({section:?})");
-    assert!(machine <= px(28.5), "the machine's name went first ({machine:?})");
+    // Narrowing the box, the machine's name always goes before the section's, and some width keeps only the
+    // section's name.
+    let mut only_section = false;
+    for width in (360..=600).rev().step_by(10) {
+        draw_at(&host, width as f32, cx);
+        let (section, machine) = widths(cx);
+        assert!(
+            section > px(28.5) || machine <= px(28.5),
+            "at {width}px the section lost its name before the machine ({section:?}, {machine:?})"
+        );
+        only_section |= section > px(28.5) && machine <= px(28.5);
+    }
+    assert!(only_section, "some width names the section alone");
     // Room for both: both are named.
     draw_at(&host, 760., cx);
     let (section, machine) = widths(cx);
@@ -231,10 +237,7 @@ fn the_halves_never_overlap(cx: &mut TestAppContext) {
             who.right() <= strip.right() + px(0.5),
             "at {width}px the who half ({who:?}) leaves the strip ({strip:?})"
         );
-        assert!(
-            cx.debug_bounds("launch-account").is_some(),
-            "at {width}px the plan chip shows"
-        );
+        assert!(cx.debug_bounds("gauge").is_some(), "at {width}px the gauge shows");
     }
 }
 

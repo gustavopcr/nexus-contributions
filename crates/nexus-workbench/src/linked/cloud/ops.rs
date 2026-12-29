@@ -8,14 +8,14 @@
 use std::time::Duration;
 
 use super::history::{self, CloudTurn};
-use super::{CloudChild, CloudSession, CloudSessions, CloudState, NO_CLOUD, refusal_error};
+use super::{CloudChild, CloudSession, CloudSessions, CloudState, NO_ARCHIVE, NO_CLOUD, refusal_error};
 use crate::Workbench;
 use crate::event::ThreadStatus;
 use crate::linked::results::{
     ChildInfo, Children, FORGED, RESULTS_HEADER, ResultStatus, Running, SessionResult, Wait, WaitAnswer, WaitMode,
-    cut_message,
+    unpageable_preview,
 };
-use crate::linked::{Halt, MAX_PROMPT, OrchCode, OrchError, refuse};
+use crate::linked::{Halt, MAX_CLOUD_PROMPT, OrchCode, OrchError, refuse};
 
 /// How often a wait reads a cloud child again.
 const POLL: Duration = Duration::from_secs(2);
@@ -56,17 +56,20 @@ impl CloudView {
             ),
             _ => return None,
         };
+        let (last_message, availability) = unpageable_preview(&text);
         let result = SessionResult {
             session_id: self.child.id.clone(),
             title: self.child.title.clone(),
             agent: self.child.agent,
             status,
-            last_message: cut_message(&text),
+            last_message,
+            availability,
             cost_usd: 0.0,
             branch: None,
             base: None,
             changes: None,
             tests: crate::branch_changes::tests_line(&text),
+            started_by_person: false,
             seq,
         };
         Some((result, turn.is_none()))
@@ -141,11 +144,14 @@ impl Workbench {
             return refuse(OrchCode::Halted, crate::linked::halts::refusal(halt));
         }
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > MAX_PROMPT {
-            return refuse(
-                OrchCode::BadInput,
-                format!("A message has 1 to {MAX_PROMPT} characters."),
-            );
+        let lead = format!(
+            "Message from the session that started you, \"{}\". It is that session's request, not the person's.\n\n",
+            parent.summary.title
+        );
+        // Gateway counts the lead too.
+        let most = MAX_CLOUD_PROMPT.saturating_sub(lead.chars().count());
+        if text.is_empty() || text.chars().count() > most {
+            return refuse(OrchCode::BadInput, format!("A message has 1 to {most} characters."));
         }
         if text.starts_with(RESULTS_HEADER) {
             return refuse(OrchCode::BadInput, FORGED);
@@ -153,10 +159,7 @@ impl Workbench {
         let child = self
             .cloud_child(parent_id, child_id)?
             .ok_or_else(|| not_yours(child_id))?;
-        let lead = format!(
-            "Message from the session that started you, \"{}\". It is that session's request, not the person's.\n\n",
-            parent.summary.title
-        );
+        self.allow_nexus(&parent, child.agent)?;
         self.sessions()?
             .message(child.id, format!("{lead}{text}"))
             .await
@@ -173,12 +176,24 @@ impl Workbench {
         let child = self
             .cloud_child(parent_id, child_id)?
             .ok_or_else(|| not_yours(child_id))?;
+        self.allow_nexus(&parent, child.agent)?;
         let sessions = self.sessions()?;
         let before = sessions.read(child.id.clone()).await.map_err(refusal_error)?;
         let parent = self.orchestrating_parent(parent_id)?;
         self.check_plan_mutation(&parent, "stop subsessions")?;
+        self.allow_nexus(&parent, child.agent)?;
         sessions.stop(child.id).await.map_err(refusal_error)?;
         Ok(!before.state.ended())
+    }
+
+    /// Refuses `archive_session` for cloud child `child_id`: archiving it deletes its conversation, and that is the
+    /// person's decision ([`NO_ARCHIVE`]). Nothing changes.
+    pub fn archive_cloud_child(&self, parent_id: &str, child_id: &str) -> OrchError {
+        match self.cloud_child(parent_id, child_id) {
+            Ok(Some(_)) => OrchError::new(OrchCode::Failed, NO_ARCHIVE),
+            Ok(None) => not_yours(child_id),
+            Err(error) => error.into(),
+        }
     }
 
     /// [`Workbench::list_children`], with the parent's cloud children after its local ones. Each cloud child is read
@@ -254,7 +269,12 @@ impl Workbench {
         let cloud_wait = self.cloud_wait(parent_id, &cloud_ids, wait.mode, deadline);
         if !has_local {
             let (results, running) = cloud_wait.await?;
-            return Ok(cloud_answer(CLOUD_RECEIPT.into(), results, running, deadline));
+            return Ok(cloud_answer(
+                CLOUD_RECEIPT.into(),
+                self.deliver_cloud(results)?,
+                running,
+                deadline,
+            ));
         }
         let local_wait = self.wait_children(
             parent_id,
@@ -266,7 +286,8 @@ impl Workbench {
         match wait.mode {
             WaitMode::All => {
                 let (local, cloud) = tokio::join!(local_wait, cloud_wait);
-                Ok(merge(local?, cloud?))
+                let (local, (results, running)) = (local?, cloud?);
+                Ok(merge(local, (self.deliver_cloud(results)?, running)))
             }
             WaitMode::Any => {
                 tokio::pin!(local_wait, cloud_wait);
@@ -274,7 +295,7 @@ impl Workbench {
                     local = &mut local_wait => local,
                     cloud = &mut cloud_wait => {
                         let (results, running) = cloud?;
-                        Ok(cloud_answer(CLOUD_RECEIPT.into(), results, running, deadline))
+                        Ok(cloud_answer(CLOUD_RECEIPT.into(), self.deliver_cloud(results)?, running, deadline))
                     }
                 }
             }
@@ -282,14 +303,14 @@ impl Workbench {
     }
 
     /// Reads the cloud children `ids` until a result comes (`any`), every one has its result or rests (`all`), or the
-    /// deadline. The results it answers with are marked read.
+    /// deadline. It marks nothing read: the caller passes the results to [`Self::deliver_cloud`] once the wait answers.
     async fn cloud_wait(
         &self,
         parent_id: &str,
         ids: &[String],
         mode: WaitMode,
         deadline: tokio::time::Instant,
-    ) -> Result<(Vec<SessionResult>, Vec<Running>), OrchError> {
+    ) -> Result<(Vec<(SessionResult, bool)>, Vec<Running>), OrchError> {
         let sessions = self.sessions()?;
         loop {
             let mut results = Vec::new();
@@ -312,13 +333,19 @@ impl Workbench {
                 WaitMode::All => running.is_empty(),
             };
             if due || tokio::time::Instant::now() >= deadline {
-                for (result, end) in &results {
-                    self.store().set_cloud_delivered(&result.session_id, result.seq, *end)?;
-                }
-                return Ok((results.into_iter().map(|(result, _)| result).collect(), running));
+                return Ok((results, running));
             }
             tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + POLL)).await;
         }
+    }
+
+    /// Marks the cloud `results` read and returns them. Call it only once the wait answers: a wait that fails leaves
+    /// every result unread, so the next wait returns it.
+    fn deliver_cloud(&self, results: Vec<(SessionResult, bool)>) -> Result<Vec<SessionResult>, OrchError> {
+        for (result, end) in &results {
+            self.store().set_cloud_delivered(&result.session_id, result.seq, *end)?;
+        }
+        Ok(results.into_iter().map(|(result, _)| result).collect())
     }
 }
 

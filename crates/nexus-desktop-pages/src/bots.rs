@@ -1,5 +1,5 @@
-//! A bot's page (canvas 01 "Sidebar and identity", 03 "A bot's chat", 04 "Overview"): its title row and its two tabs,
-//! Chat and Overview. The sidebar's bot rows open it (`workspace/sidebar.rs`); Nexus itself keeps the Assistant's page.
+//! A bot's page (canvas 01 "Sidebar and identity", 03 "A bot's chat", 04 "Overview", and the "Bot History tab"
+//! design): its title row and its three tabs, Chat, Overview and History. The sidebar's bot rows open it (`workspace/sidebar.rs`); Nexus itself keeps the Assistant's page.
 //! It reads the window's [`Bots`] model and asks nothing of Gateway beyond what the model reads.
 
 use gpui_kit::assets::IconName as Lucide;
@@ -14,32 +14,56 @@ use nexus_desktop_ui::facet::{Look, facet};
 use nexus_desktop_ui::floating_dock::{DockHeight, floating_dock};
 use nexus_desktop_ui::frost::top_fade;
 use nexus_desktop_ui::glass::jump_circle;
+use nexus_desktop_ui::i18n::tr;
 
+#[path = "bots_history.rs"]
+mod history;
+#[path = "bots_memory_grants.rs"]
+mod memory_grants;
 #[path = "bots_overview.rs"]
 mod overview;
+pub use memory_grants::OpenProject;
 
 use super::{palette, ui};
 use crate::palette::Palette;
 
 mod closed_line;
 mod composer;
+mod conv_blocks;
+mod conv_rows;
+mod conv_words;
 #[cfg(test)]
 mod fixture;
+pub(crate) mod model_panel;
+pub(crate) mod model_words;
+#[cfg(test)]
+mod open_tests;
+mod outcome_lines;
+pub(crate) mod pay_strip;
 mod queue;
+mod queue_rows;
 mod run_blocks;
+mod stash;
+mod strip;
 mod transcript;
+pub(crate) mod who_pays;
 use composer::BotComposer;
+pub use composer::{BotMic, Catalog, ComposerLinks};
+pub use pay_strip::{OpenPage, PayLinks};
+pub use stash::{StashLinks, StashedText};
 use transcript::BotChat;
+pub use who_pays::{BotLogin, BudgetWords, OnCloud, PayFacts, PlanWords};
 
 /// The title row's height, as the other pages' heads.
 const HEAD: f32 = 44.;
 
-/// The page's two tabs.
+/// The page's three tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
     Chat,
     Overview,
+    History,
 }
 
 /// One bot's page.
@@ -57,14 +81,35 @@ pub struct BotPage {
     transcript: BotChat,
     /// The waiting message under the pointer, which shows whole.
     queue_hovered: Option<String>,
+    /// The usage gauge in the strip and who pays (`pay_strip.rs`).
+    pay: pay_strip::PayState,
+    /// The model chip's panel (`model_panel.rs`).
+    models: model_panel::ModelPanel,
+    /// The stash's menu is open (`stash.rs`).
+    stash_open: bool,
+    /// The window's dictation, for the message box (`composer.rs`).
+    composer_links: Option<composer::ComposerLinks>,
     /// Overview's When it runs, made on its first draw (`bots_overview.rs`).
     schedules: Option<Entity<overview::BotSchedules>>,
+    /// History's runs (`bots_history.rs`), while that tab shows: its going stops page 1's reads.
+    history: Option<Entity<history::BotHistory>>,
+    /// The organization's projects, as the window read them: a GitHub trigger lists the repositories of those the bot
+    /// works in.
+    projects: Vec<crate::bot_new::ProjectChoice>,
+    /// Overview's Project memory shows: `NEXUS_UI_PROJECT_MEMORY`, read when the page opens (`bots_memory_grants.rs`).
+    memory_grants_on: bool,
+    /// Opens a project's page from a Project memory row; None until the window gives it.
+    open_project: Option<OpenProject>,
+    /// While the Chat tab shows, a conversation's chat keeps reading though nothing in it is live.
+    chat_watch: Option<nexus_desktop_models::bots::chat::ChatWatch>,
     _watch: Subscription,
 }
 
 impl BotPage {
     pub fn new(bots: Entity<Bots>, id: String, org_name: SharedString, cx: &mut Context<Self>) -> Self {
         let watch = cx.subscribe(&bots, |this: &mut Self, _, event: &BotsEvent, cx| match event {
+            // Opening the chat, or a change to it, only reads: it never starts a run. A run that waits for the
+            // person's plan starts from the app's own poll (`nexus_cloud`'s `claim_bot_runs`).
             BotsEvent::Chat(id) if *id == this.id => {
                 this.follow_send(cx);
                 // What each run did: the newest runs and the live ones, read while the page shows.
@@ -78,13 +123,14 @@ impl BotPage {
                 }
                 cx.notify();
             }
-            BotsEvent::Runs(id) | BotsEvent::Updated(id) if *id == this.id => cx.notify(),
+            BotsEvent::Runs(id) | BotsEvent::Updated(id) | BotsEvent::MemoryGrants(id) if *id == this.id => cx.notify(),
             BotsEvent::Listed | BotsEvent::Reset => cx.notify(),
             _ => {}
         });
-        bots.update(cx, |bots, cx| {
+        let chat_watch = bots.update(cx, |bots, cx| {
             bots.load_runs(&id, cx);
             bots.open_chat(&id, cx);
+            (Tab::default() == Tab::Chat).then(|| bots.watch_chat(&id, cx))
         });
         Self {
             bots,
@@ -95,7 +141,16 @@ impl BotPage {
             dock_height: DockHeight::default(),
             transcript: BotChat::default(),
             queue_hovered: None,
+            pay: pay_strip::PayState::default(),
+            models: model_panel::ModelPanel::default(),
+            stash_open: false,
+            composer_links: None,
             schedules: None,
+            history: None,
+            projects: Vec::new(),
+            memory_grants_on: crate::services::config::project_memory_enabled(),
+            open_project: None,
+            chat_watch,
             _watch: watch,
         }
     }
@@ -105,15 +160,43 @@ impl BotPage {
         &self.id
     }
 
+    /// The organization's projects (the window's, as New bot gets them), for the Overview's GitHub triggers and the
+    /// names of its Project memory rows. The window gives them on each change of its list; the same list changes
+    /// nothing.
+    pub fn set_projects(&mut self, projects: Vec<crate::bot_new::ProjectChoice>, cx: &mut Context<Self>) {
+        if self.projects == projects {
+            return;
+        }
+        if let Some(schedules) = &self.schedules {
+            let projects = projects.clone();
+            schedules.update(cx, |schedules, cx| schedules.set_projects(projects, cx));
+        }
+        self.projects = projects;
+        cx.notify();
+    }
+
     pub fn tab(&self) -> Tab {
         self.tab
     }
 
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        if self.tab != tab {
-            self.tab = tab;
-            cx.notify();
+        if self.tab == tab {
+            return;
         }
+        self.tab = tab;
+        if tab == Tab::Overview {
+            self.load_memory_grants(cx);
+        }
+        self.history = (tab == Tab::History).then(|| {
+            let (bots, id) = (self.bots.clone(), self.id.clone());
+            let open = self.pay.links.as_ref().map(|links| links.open_session.clone());
+            cx.new(|cx| history::BotHistory::new(bots, id, open, cx))
+        });
+        self.chat_watch = (tab == Tab::Chat).then(|| {
+            let id = self.id.clone();
+            self.bots.update(cx, |bots, cx| bots.watch_chat(&id, cx))
+        });
+        cx.notify();
     }
 
     fn render_head(
@@ -174,15 +257,39 @@ impl BotPage {
                 ui::tabs(palette)
                     .ml(px(10.))
                     .child(tab("bot-tab-chat", "Chat", Tab::Chat, cx))
-                    .child(tab("bot-tab-overview", "Overview", Tab::Overview, cx)),
+                    .child(tab("bot-tab-overview", "Overview", Tab::Overview, cx))
+                    .child(tab("bot-tab-history", "History", Tab::History, cx)),
             )
             .child(div().flex_1())
             .child(toggle)
     }
 
     /// The bot's mark, name and job: an empty chat, and the Overview until it has its own page.
-    fn render_intro(&self, bot: &Bot, detail: Option<&'static str>, palette: Palette) -> Div {
+    fn render_intro(&self, bot: &Bot, detail: Option<SharedString>, palette: Palette, selectable_job: bool) -> Div {
         let look = Look::of(bot.avatar.as_deref(), &bot.id);
+        let summary = if selectable_job {
+            v_flex()
+                .items_center()
+                .py(px(8.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.strong)
+                        .child(bot.name.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_center()
+                        .text_size(px(13.))
+                        .text_color(palette.faint)
+                        .child(ui::selectable_note("bot-overview-job", bot.job.clone(), palette)),
+                )
+        } else {
+            ui::empty(bot.name.clone(), bot.job.clone(), palette).py(px(8.))
+        };
         v_flex()
             .items_center()
             .pt(px(72.))
@@ -194,7 +301,7 @@ impl BotPage {
                 palette.foreground,
                 false,
             ))
-            .child(ui::empty(bot.name.clone(), bot.job.clone(), palette).py(px(8.)))
+            .child(summary)
             .children(detail.map(|line| ui::note(line, palette)))
     }
 
@@ -227,8 +334,13 @@ impl BotPage {
             Load::Ready(chat) if chat.cards.is_empty() => self
                 .render_intro(
                     bot,
-                    Some("Message it, or wait for a trigger. Each message starts a run."),
+                    Some(if self.bots.read(cx).is_conversation(&self.id) {
+                        tr("Message it, or wait for a trigger. It keeps one conversation.")
+                    } else {
+                        tr("Message it, or wait for a trigger. Each message starts a run.")
+                    }),
                     palette,
+                    false,
                 )
                 .into_any_element(),
             // The session's transcript: oldest run at the top, as a conversation reads.
@@ -267,7 +379,8 @@ impl BotPage {
             .pt(px(8.))
             .pb(px(28.))
             .child(self.render_queue(palette, cx))
-            .child(self.render_composer(palette, window, cx));
+            .child(self.render_composer(palette, window, cx))
+            .child(self.render_strip(bot, palette, window, cx));
         let dock = floating_dock(dock, self.dock_height.clone(), palette, cx, |_, cx| cx.notify());
         v_flex()
             .relative()
@@ -304,6 +417,10 @@ impl Render for BotPage {
         let body = match self.tab {
             Tab::Chat => self.render_chat(&bot, window, cx).into_any_element(),
             Tab::Overview => self.render_overview(&bot, window, cx),
+            Tab::History => match &self.history {
+                Some(history) => history.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
         };
         v_flex()
             .id("bot-page")

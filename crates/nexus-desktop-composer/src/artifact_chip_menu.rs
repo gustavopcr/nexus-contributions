@@ -23,6 +23,7 @@ use nexus_desktop_services::library::{Action, Row};
 use nexus_desktop_ui::i18n::tr;
 use nexus_desktop_ui::motion;
 use nexus_desktop_ui::palette::Palette;
+use nexus_desktop_ui::tooltip::ButtonTip as _;
 
 /// Opens an artifact beside the chat, at the version it was added at.
 pub type OpenArtifact = Rc<dyn Fn(ArtifactRef, &mut Window, &mut App)>;
@@ -69,7 +70,7 @@ pub fn chip_actions(row: &Row, admin: bool) -> Vec<Action> {
 }
 
 /// A sent message's Artifact chip, with its ⋯. `chip` draws the chip around the slot it is given.
-#[derive(IntoElement)]
+#[derive(gpui_kit::IntoElement)]
 pub struct SentArtifactChip {
     pub key: SharedString,
     pub reference: Arc<ArtifactRef>,
@@ -121,8 +122,7 @@ fn version_slot(
         .w(px(MORE))
         .h(px(MORE))
         .rounded(px(nexus_desktop_ui::tokens::radius::INLINE))
-        .accessibility_label(label.clone())
-        .tooltip(label)
+        .tip_icon(label)
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |popup, window, cx| {
             build(popup, &for_menu, window, cx)
         })

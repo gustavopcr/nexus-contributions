@@ -1,5 +1,7 @@
 //! Wire the active GPUI session and its actual resource registries to navigation.
 use super::*;
+use nexus_desktop_ui::aimed::aimed;
+use nexus_workbench::hidden_chars::show_hidden;
 use std::time::{Duration, Instant};
 mod state;
 mod status;
@@ -214,6 +216,16 @@ impl Workspace {
         self.side.shared_terminal()?.read(cx).command_now(execution)
     }
 
+    /// How a row outside the Workbench names `target`: an agent's command by its title in the Commands list, never by
+    /// its execution id.
+    pub(in crate::workspace) fn workbench_target_label(&self, target: &Target, cx: &App) -> String {
+        let name = match target {
+            Target::Terminal(execution) => self.command_now(execution, cx).map(|now| now.title),
+            _ => None,
+        };
+        target.label(name.as_deref())
+    }
+
     /// Stop command `execution` of the session on screen, as its Stop in the Commands list does.
     pub(in crate::workspace) fn stop_command(&mut self, execution: &str, cx: &mut Context<Self>) {
         if let Some(commands) = self.side.shared_terminal().cloned() {
@@ -362,13 +374,11 @@ impl Workspace {
     ) -> Option<AnyElement> {
         use crate::side::browser::agent::Answer;
         let browser = self.side.browsers.get(id)?.clone();
-        if let Some(element) = render_purchase(&browser, palette, cx) {
-            return Some(element);
-        }
         let request = browser.read(cx).permission_request()?;
         let allow = browser.clone();
         let decline = browser;
         let allow_id = request.id.clone();
+        let asked = request.id.clone();
         let decline_id = request.id;
         Some(
             h_flex()
@@ -376,8 +386,10 @@ impl Workspace {
                 .flex_wrap()
                 .text_size(px(12.))
                 .text_color(palette.muted)
-                .child(format!("Agent wants the browser back · {}", request.url))
-                .child(
+                .child(format!("Agent wants the browser back · {}", show_hidden(&request.url)))
+                .child(aimed(
+                    "workbench-browser-allow",
+                    &asked,
                     crate::side::chip("workbench-browser-allow", "Allow", false, palette).on_click(cx.listener(
                         move |_, _, _, cx| {
                             allow.update(cx, |browser, cx| {
@@ -385,7 +397,7 @@ impl Workspace {
                             });
                         },
                     )),
-                )
+                ))
                 .child(
                     crate::side::chip("workbench-browser-decline", "Don't allow", false, palette).on_click(
                         cx.listener(move |_, _, _, cx| {
@@ -393,45 +405,6 @@ impl Workspace {
                                 browser.answer_request_id(&decline_id, Answer::Decline, cx)
                             });
                         }),
-                    ),
-                )
-                .into_any_element(),
-        )
-    }
-    fn view_workbench_once(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        self.manual_workbench();
-        if let Some(id) = self.navigation_id() {
-            self.navigation(&id).unread.clear();
-        }
-        self.show_workbench_target(target, false, window, cx);
-    }
-
-    /// A hidden workbench reports activity in the conversation, without repeating its mode controls.
-    pub(in crate::workspace) fn render_background_workbench(
-        &self,
-        palette: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.side.open {
-            return None;
-        }
-        let id = self.navigation_id()?;
-        let state = self.side.navigation.get(&id)?;
-        let target = state.unread.last()?.clone();
-        Some(
-            h_flex()
-                .gap(px(8.))
-                .text_size(px(12.))
-                .text_color(palette.muted)
-                .child(div().flex_1().min_w(px(0.)).truncate().child(format!(
-                    "Workbench activity · {} {} · {}",
-                    state.unread.len(),
-                    if state.unread.len() == 1 { "update" } else { "updates" },
-                    target.label()
-                )))
-                .child(
-                    crate::side::chip("workbench-view-latest", "View latest", false, palette).on_click(
-                        cx.listener(move |this, _, window, cx| this.view_workbench_once(target.clone(), window, cx)),
                     ),
                 )
                 .into_any_element(),
@@ -452,7 +425,12 @@ impl Workspace {
         let id = self.navigation_id()?;
         let state = self.side.navigation.get(&id)?;
         let label = status::resume_label(state.manual, state.unread.len())?;
-        let tip: SharedString = status::resume_tip(state.unread.last().or(state.latest.as_ref())).into();
+        let newest = state
+            .unread
+            .last()
+            .or(state.latest.as_ref())
+            .map(|target| self.workbench_target_label(target, cx));
+        let tip: SharedString = status::resume_tip(newest.as_deref()).into();
         Some(
             h_flex()
                 .id("workbench-resume-following")
@@ -467,7 +445,7 @@ impl Workspace {
                 .text_color(palette.muted)
                 .cursor_pointer()
                 .hover(|style| style.bg(palette.hover).text_color(palette.foreground))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tip_status(tip)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.follow_workbench(cx)))
                 .child(label)
@@ -487,36 +465,3 @@ impl Workspace {
 #[cfg(test)]
 #[path = "navigation/view_tests.rs"]
 mod view_tests;
-
-/// A purchase waiting in the session's browser, in the conversation: the price and the merchant, with Approve and
-/// Decline. It never offers "always" (`side/browser/agent/checkout.rs`).
-fn render_purchase(
-    browser: &Entity<crate::side::browser::Browser>,
-    palette: Palette,
-    cx: &mut Context<Workspace>,
-) -> Option<AnyElement> {
-    let line = browser.read(cx).purchase_request()?.purchase.prompt("Agent");
-    let approve = browser.clone();
-    let decline = browser.clone();
-    Some(
-        h_flex()
-            .gap(px(6.))
-            .flex_wrap()
-            .text_size(px(12.))
-            .text_color(palette.muted)
-            .child(line)
-            .child(
-                crate::side::chip("workbench-purchase-approve", "Approve", false, palette).on_click(
-                    cx.listener(move |_, _, _, cx| approve.update(cx, |browser, cx| browser.answer_purchase(true, cx))),
-                ),
-            )
-            .child(
-                crate::side::chip("workbench-purchase-decline", "Decline", false, palette).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        decline.update(cx, |browser, cx| browser.answer_purchase(false, cx))
-                    }),
-                ),
-            )
-            .into_any_element(),
-    )
-}

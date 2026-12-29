@@ -14,6 +14,45 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   here signs out both.
 - Lists your recent chat sessions, grouped by day (Today, Yesterday, Previous 7 days and so on), and opens one.
   Search filters them by title.
+- Shows [Board](docs/development.md#test-nexus-board) automatically when you sign in to the pilot organization on beta.
+  Messages appear as soon as you send them. If a send fails, choose **Retry** or **Discard** under the message.
+  Use the folder button beside **Channels** to group channels on this computer.
+  Drag a channel onto a group or right-click it to move it.
+  Drag the divider to resize a thread. In workspaces with thread sessions enabled, send a request with
+  `@nexus` to start a session or continue one you started. The **Nexus** pane lets you draft a message privately.
+- Opens PDFs in Files, under a toolbar the pages scroll beneath: the Contents button and the page indicator on the
+  left; zoom out, the zoom (click it to fit the width), zoom in, Find and the View menu on the right. The View menu
+  picks the layout (Continuous, Book pages, One page), the zoom (Fit width, Fit page, Actual size), the page theme
+  (Light, Sepia, Dark) and the contents, each checked while it is on. In a narrow pane zoom in and out move into the
+  View menu. A page you jump to lands below the toolbar.
+  Click the page indicator and enter a printed label, such as `iv` or `56`.
+  When the label differs, the position in the file appears in parentheses.
+  Use `#70` to go to the 70th page of the file, even if the book repeats a label.
+  PDFs without labels use file positions.
+  After following a link or going to a page, ⌘[, the mouse's back button or the "Back to page N" chip returns to the
+  line you were reading, at any zoom or layout; ⌘] goes forward again. Scrolling and ← / → are not jumps.
+  A PDF on this computer opens again at the line you were reading, with its zoom and layout, even after a restart.
+  Changing the layout or fitting the zoom keeps that line in place.
+  A PDF with a table of contents shows a Contents button (⌥⌘3) that opens it beside the pages: type to filter it,
+  ↑ / ↓ and Enter to jump, Escape to clear. The section you are reading is marked, and a jump from it is one Back
+  returns from. It stays open for that PDF the next time; in a narrow pane it lies over the pages.
+  ⌘F finds text in a PDF as you type, in any case and across line breaks and hyphenated words: the bar counts the
+  matches ("12 of 41"), every match in view is tinted and the current one more strongly. ⌘G / Enter and ⇧⌘G / ⇧Enter
+  go to the next and previous match, round at the ends; the list button shows every match with its printed page and
+  the words around it. Back returns from the first jump. Escape closes the bar and clears the tints.
+  Focus reading (⌥⌘F, Ctrl+Alt+F elsewhere, or Focus reading at the end of the View menu) leaves a PDF in the
+  Workbench alone under the window's title bar: the Workbench takes the window, and the sidebar, the Workbench's tabs
+  and the Files header go; the toolbar stays. Escape (once the find bar, the contents' filter, a menu or a link preview
+  has had its own), ⌥⌘F again or the Exit button at the toolbar's end puts the window back as it was. Another file,
+  the file tree or hiding the Workbench ends it too. The hidden sidebar is never saved.
+  Notes: the Note button in the toolbar, or N on the page, then a click sticks a note there, open to type on. Click a
+  note to type on it, drag it to move it, drag its bottom right corner to resize it, pick a colour from the strip above
+  it, and ⌫ or its right-click menu deletes it. Escape ends typing, then puts the tool down, then lets the note go.
+  Notes are kept on this computer for each PDF, and stay their colour on every page theme.
+  Pen and Eraser: the toolbar's buttons, P and E on the page, or the strip over a note being typed on. The pen draws on
+  the page (or on that note), smoothed, and stays where it was drawn at any zoom, layout and page theme; the eraser
+  rubs out each stroke it touches. ⌘Z takes back the last stroke drawn or rubbed out; Escape first cancels a stroke
+  being drawn.
 - Searches projects from the magnifier in the Projects row. The input replaces the label beside its button.
   It matches project names, branches, and session titles. Chats stay unchanged; Escape clears, then closes search.
 - Sends a message and streams the answer as Markdown, with code highlighting.
@@ -40,10 +79,14 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   For shared projects, choose **Folder trust…** from the project's menu to open **This computer**.
   If no folder is linked, choose **Use existing folder…**, then change **Trust this folder**.
   Choosing a folder does not grant trust. If the trust check fails, use **Retry trust check**.
-- Runs Code sessions on this computer (Claude Code or Codex): starts one in a project, sends to it, stops it, and
-  answers its questions to use a tool. One app owns the sessions at a time. While another app holds them (an older
+- Runs Claude Code, Codex, Grok, OpenCode, Antigravity, Muse Code and Mistral Vibe sessions on this computer.
+  Start a session in a project, send prompts, stop it, and answer tool requests.
+  One app owns the sessions at a time. While another app holds them (an older
   Nexus install still running), this build only reads them and says so. Take over, then quit the other app: this
   build runs them once it closes.
+- Lets local Code sessions and their subsessions propose a personal MCP server from a message typed in Desktop.
+  Review the proposal in the session that made it. **Save disabled** stores the server.
+  Enter any credentials and enable the server in **Settings**.
 - Switch between Claude Code and Codex from a Code session's model picker.
   Confirm which provider receives the original request and recent messages, and who pays for the new agent.
   The old agent and its sub-agents stop. The next message continues in the same thread and worktree.
@@ -78,14 +121,16 @@ The shared crates are in `crates/`, members of this Cargo workspace: `nexus-work
   It releases after work finishes or you turn it off. It applies while Nexus is open, including in the tray.
   Manual locks and system policies still apply. Linux needs ScreenSaver and logind inhibition services on D-Bus.
 - Keeps agents running after it quits when "Keep agents running when Nexus quits" is on (Settings › App).
-  A shared background service keeps the sessions running; either app can reconnect.
+  A shared background service keeps the sessions running; either app can reconnect. It stops by itself 15 minutes after
+  the last app left and the last session finished, but stays up for schedules that are on.
   GPUI can start that service from its own binary.
 
 Code sessions start with the Workbench closed. Each session keeps its visibility choice while Nexus stays open.
 Follow agent selects the exact resource while that session's Workbench is open.
 Choose Manual, switch tools, interact with content, or hide the pane to keep your place.
-View latest opens one item in Manual. Follow agent resumes the latest ready item.
-A hidden pane stays hidden and shows background activity. Resizing preserves the mode.
+Follow agent resumes the latest ready item.
+A hidden pane stays hidden. When you open it, a dot marks each tab with activity you have not seen.
+Resizing preserves the mode.
 Following changes navigation only. Permission requests stay in the conversation, and Manual does not stop execution.
 
 Workbench Terminal opens the computer's shell in the current folder.
@@ -128,7 +173,7 @@ A machine session's window closes when the sign-in changes, or when the session 
 While the machine sleeps or its connection is down, the window says so and stays open.
 It reads again when the machine answers. Opening or showing the window does not wake the machine.
 Saving a file or typing in a command does, as in the main window. Unsaved edits move with the window.
-Transfers preserve filters, expanded folders, Show all, file/line selection, preview mode, image zoom and PDF page.
+Transfers preserve filters, expanded folders, Show all, file/line selection, preview mode, image zoom and the PDF's line, zoom and layout.
 Fresh views reread the original session folder. Open in editor keeps that folder/path/line and uses the current saved editor.
 Agent completion refreshes detached file lists, including after the source window closes.
 Files and Browser return independently, including when their shared destination waits for Account or local store readiness.
@@ -212,7 +257,7 @@ Install the toolchain once:
 
 | | What to install |
 | --- | --- |
-| Everyone | Rust 1.97 through rustup. `rust-toolchain.toml` pins it, and rustup installs it on first use. |
+| Everyone | Rust 1.100 through rustup. `rust-toolchain.toml` pins it, and rustup installs it on first use. |
 | macOS | The Xcode command line tools (`xcode-select --install`), cmake and Ninja (`brew install cmake ninja`). GPUI compiles its Metal shaders at run time, so full Xcode is not needed. |
 | Linux (Arch) | `sudo pacman -S base-devel clang cmake fontconfig freetype2 wayland libxkbcommon libxkbcommon-x11 libxcb vulkan-icd-loader ninja alsa-lib gtk3 libayatana-appindicator` and your GPU's Vulkan driver |
 | Linux (Debian, Ubuntu) | `sudo apt install build-essential clang cmake libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libvulkan1 ninja-build libasound2-dev libgtk-3-dev libayatana-appindicator3-dev` |
@@ -486,8 +531,8 @@ Before you add code, read the [code guide](docs/code-guide.md) for the rules and
 
 These choices describe the current implementation and its remaining tradeoffs.
 
-- **GPUI through GPUI Kit 0.9.0.** Zed does not publish a current `gpui` crate.
-  Longbridge's `gpui-kit` pins a matching set of GPUI snapshots (`gpui-pre` 0.3.11) and adds the components: text
+- **GPUI through GPUI Kit 1.0.0.** Zed publishes GPUI as the standalone `gpui` crate.
+  Longbridge's `gpui-kit` pins a matching `gpui` release (0.3.0) and adds the components: text
   input, Markdown view, buttons and the title bar. Bump the pin on purpose, because any snapshot can change GPUI's
   API.
 - **Member of the root Cargo workspace.** The app builds in the repository's root workspace with the CLI and shared crates.
@@ -533,6 +578,13 @@ These choices describe the current implementation and its remaining tradeoffs.
 - **One owner for the Code sessions.** This build, the background service and an older Nexus install share the
   store. Whichever starts first takes its lock and runs the agents. The others read the store every 2 seconds. With Keep agents running on, the
   background service holds the lock, and each app sends it the commands.
+- **The background service can sign itself in.** With no app connected, it reads the sign-in, the settings and the
+  keychain values this build saved, and asks Gateway for the organization. It writes none of them, and it opens no
+  keychain dialog. An app that connects hands over its own sign-in, which replaces it.
+- **The background service watches and browses alone.** With no app connected, it runs the pull request watch, answers
+  the agents' pull request tools, and opens a headless Chrome or Chromium with an empty profile for their browser
+  tools. It shows no notifications. When an app connects, the app does all of this, so no news is told twice.
+  A note change and `request_secret` need the app: without one, the agent hears so at once.
 
 ## Known gaps
 

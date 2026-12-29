@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use nexus_host::agent_files::AgentFiles;
-use nexus_host::server::{HostInfo, Hub, PROTOCOL, Server, serve_unix};
+use nexus_host::server::{HostInfo, Hub, PROTOCOL, Server};
 use nexus_workbench::api::{AgentInfo, Api, Machine};
 use nexus_workbench::event::{SessionAgent, Usage};
 use nexus_workbench::process::Spawn;
@@ -23,6 +23,8 @@ pub struct TestHost {
     /// The host's folder: its `agent.env` and `mcp.json` reach the stand-in as they reach the real agents.
     files: AgentFiles,
     record_inputs: bool,
+    /// The real host whose sign-in this one has, for a test that changes it. Unset: no identity.
+    pub sign_in: std::sync::OnceLock<Arc<nexus_host::gateway::HeadlessHost>>,
 }
 
 impl Host for TestHost {
@@ -89,6 +91,10 @@ impl Host for TestHost {
     fn emit(&self, emit: Emit) {
         self.hub.publish(&emit);
     }
+
+    fn session_choice_identity(&self) -> Option<String> {
+        self.sign_in.get()?.session_choice_identity()
+    }
 }
 
 pub struct TestMachine {
@@ -121,7 +127,8 @@ impl Machine for TestMachine {
     }
 
     fn switch_refusal(&self, target: &nexus_workbench::agent_switch::AgentSwitch) -> Option<String> {
-        self.cloud.as_ref()?.switch_refusal(target)
+        // No home: no agent has signed in on this fixture machine itself.
+        self.cloud.as_ref()?.switch_refusal(target, &Default::default())
     }
 }
 
@@ -136,6 +143,7 @@ pub struct Running {
     /// The same server the socket serves, for a connection a test opens itself.
     pub server: Arc<Server>,
     pub hub: Hub,
+    pub host: Arc<TestHost>,
 }
 
 pub fn root(name: &str) -> PathBuf {
@@ -174,12 +182,15 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
         memory,
         files: AgentFiles::new(root.clone()),
         record_inputs: cloud,
+        sign_in: Default::default(),
     });
+    let test_host = host.clone();
     let store = Store::open(&root.join("workbench.sqlite3")).unwrap_or_else(|e| panic!("{e}"));
     let config = Config {
         scope: "gw|org".into(),
         // Linked sessions' worktrees (tests/orchestra.rs).
         worktrees: Some(root.join("worktrees")),
+        git_settings: Some(root.join("gitconfig")),
         accounts: cloud.then(|| root.join("accounts")),
         shell: nexus_workbench::process::Shell::sh(),
         terminal,
@@ -193,6 +204,13 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
             cloud: cloud.then(|| AgentFiles::new(root.clone())),
         }),
     );
+    let shells = nexus_workbench::shell_pty::Shells::new(
+        nexus_workbench::process::Shell::sh(),
+        Arc::new(String::new),
+        nexus_workbench::shell_pty::Limits::default(),
+    );
+    // As the host does: a job in the person's shells holds the machine.
+    shells.claim_in(api.workbench());
     let server = Arc::new(Server {
         api: api.clone(),
         hub: hub.clone(),
@@ -209,11 +227,7 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
                 .chain([nexus_workbench::shell_pty::FEATURE.to_string()])
                 .collect(),
         },
-        shells: Some(nexus_workbench::shell_pty::Shells::new(
-            nexus_workbench::process::Shell::sh(),
-            Arc::new(String::new),
-            nexus_workbench::shell_pty::Limits::default(),
-        )),
+        shells: Some(shells),
         local: None,
         provision: Some(nexus_host::provision::Places::with_vars(
             root.clone(),
@@ -224,9 +238,15 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
         tools_host: None,
     });
     let socket = root.join("host.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap_or_else(|e| panic!("{e}"));
     let (stop, stopped) = watch::channel(false);
-    tokio::spawn(serve_unix(listener, server.clone(), stopped));
+    // Windows has no host socket: its tests reach the server through `serve_socket` only.
+    #[cfg(unix)]
+    {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap_or_else(|e| panic!("{e}"));
+        nexus_task::spawn(nexus_host::server::serve_unix(listener, server.clone(), stopped));
+    }
+    #[cfg(not(unix))]
+    drop(stopped);
     Running {
         root,
         socket,
@@ -235,5 +255,6 @@ fn start_configured(name: &str, terminal: bool, cloud: bool) -> Running {
         stop,
         server,
         hub,
+        host: test_host,
     }
 }

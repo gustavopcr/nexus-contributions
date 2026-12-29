@@ -4,6 +4,7 @@
 use super::list;
 use super::rows::RowState;
 use super::*;
+use crate::ui::i18n::tr;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 
 impl SharedTerminals {
@@ -225,6 +226,13 @@ impl SharedTerminals {
             }
             ids.len()
         };
+        // A maximized well's row alone takes the pane, while it is listed and open.
+        let maximized = self.wells.maximized().and_then(|key| {
+            self.pane_list
+                .ids()
+                .position(|id| id == key.as_ref())
+                .filter(|_| !self.collapsed.contains(key.as_ref()) && self.outputs.contains_key(key.as_ref()))
+        });
 
         let mut header: Vec<AnyElement> = Vec::new();
         if !self.read_only {
@@ -244,7 +252,10 @@ impl SharedTerminals {
         }
         let attention = self.entries.iter().filter(|entry| entry.needs_attention()).count();
         if !self.read_only && tab == Tab::Active && attention > 0 {
-            header.push(self.render_attention(attention, palette, cx));
+            let maximized_id = maximized
+                .and_then(|ix| self.pane_list.row(ix))
+                .map(|row| row.id.as_str());
+            header.push(self.render_attention(attention, &words, maximized_id, palette, cx));
         }
         if self.history_allowed
             && !self.read_only
@@ -253,13 +264,6 @@ impl SharedTerminals {
             header.push(self.render_delete_confirmation(ids.len(), motion, palette, cx));
         }
 
-        // A maximized well's row alone takes the pane, while it is listed and open.
-        let maximized = self.wells.maximized().and_then(|key| {
-            self.pane_list
-                .ids()
-                .position(|id| id == key.as_ref())
-                .filter(|_| !self.collapsed.contains(key.as_ref()) && self.outputs.contains_key(key.as_ref()))
-        });
         // Only the rows near the screen are made: the list asks for each by its place (`render_pane_item`).
         let body = if shown == 0 {
             div()
@@ -398,7 +402,7 @@ impl SharedTerminals {
                 },
             )
             .child(
-                ui::ghost_button("commands-native-shell", "New shell", palette).when(!self.busy, |button| {
+                ui::ghost_button("commands-native-shell", tr("New shell"), palette).when(!self.busy, |button| {
                     button.on_click(cx.listener(|this, _, _, cx| this.open_shell(cx)))
                 }),
             )
@@ -450,9 +454,7 @@ impl SharedTerminals {
                             .cursor_pointer()
                             .hover(|style| style.bg(palette.hover))
                             .child(glyph(Lucide::X, palette.icon).size(px(12.)))
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Clear search").build(window, cx)
-                            })
+                            .aria_label("Clear search")
                             .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                     )
             })
@@ -460,7 +462,14 @@ impl SharedTerminals {
     }
 
     /// One line above the list while commands wait: how many, and the batch decisions.
-    fn render_attention(&self, count: usize, palette: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_attention(
+        &self,
+        count: usize,
+        words: &[String],
+        maximized: Option<&str>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
             .debug_selector(|| "commands-attention".into())
             .w_full()
@@ -484,7 +493,14 @@ impl SharedTerminals {
                         if count == 1 { "s" } else { "" }
                     )),
             )
-            .child(self.render_bulk_actions(palette, cx))
+            .child(self.render_bulk_actions(
+                |entry| {
+                    let shown = maximized.map_or_else(|| list::matches(entry, words), |id| id == entry.id.as_str());
+                    batch::PendingRowVisibility::new(shown, !self.collapsed.contains(&entry.id))
+                },
+                palette,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -601,11 +617,11 @@ impl SharedTerminals {
         }
         let state = ui::empty_state(
             Lucide::SquareTerminal,
-            "No commands running",
+            tr("No commands running"),
             if self.read_only {
-                "Commands the agent runs show here."
+                tr("Commands the agent runs show here.")
             } else {
-                "Commands the agent runs show here. Open a shell of your own with New shell."
+                tr("Commands the agent runs show here. Open a shell of your own with New shell.")
             },
             palette,
         );
@@ -614,7 +630,7 @@ impl SharedTerminals {
         }
         state
             .child(
-                ui::button("commands-empty-shell", "New shell", palette).when(!self.busy, |button| {
+                ui::button("commands-empty-shell", tr("New shell"), palette).when(!self.busy, |button| {
                     button.on_click(cx.listener(|this, _, _, cx| this.open_shell(cx)))
                 }),
             )

@@ -13,10 +13,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use nexus_workbench::attachment_upload::{CANCELLED, Outcome, UploadRun};
 
+use super::drafts::{Home, ParkedDraft};
 use super::{View, Workspace};
 use crate::attachments::Draft;
 use crate::palette::Palette;
 pub(super) use crate::services::put_back::{ahead, kept, restored};
+
+/// Under a message whose files did not go, back in its session's draft.
+const FILES_FAILED: &str = "The files did not send. The message is back in this draft.";
 
 /// How often the chips read the upload's progress while it runs.
 const POLL: Duration = Duration::from_millis(100);
@@ -25,9 +29,23 @@ const POLL: Duration = Duration::from_millis(100);
 pub(super) struct Uploading {
     /// The Code view the message was sent from: a session's id, or a new session's draft id.
     view: String,
+    /// That session, with the account it was sent from.
+    from: Option<Home>,
     text: String,
     draft: Draft,
     run: Arc<UploadRun>,
+}
+
+/// A refused send's reason for the person. The session's computer names a session it does not have by its id
+/// ("No session cs_….", nexus-workbench), which says nothing to them.
+fn in_words(error: String) -> String {
+    let id = error.strip_prefix("No session ").map(|rest| rest.trim_end_matches('.'));
+    match id {
+        Some(id) if !id.is_empty() && !id.contains(' ') => {
+            crate::i18n::tr("This session is no longer on its machine.").to_string()
+        }
+        _ => error,
+    }
 }
 
 impl Workspace {
@@ -41,6 +59,7 @@ impl Workspace {
         draft.upload = Some(run.clone());
         self.uploading.push(Uploading {
             view: String::new(),
+            from: None,
             text: text.to_string(),
             draft: draft.clone(),
             run: run.clone(),
@@ -67,10 +86,12 @@ impl Workspace {
     }
 
     /// The upload belongs to the Code view open now.
-    pub(super) fn upload_view(&mut self) {
+    pub(super) fn upload_view(&mut self, cx: &App) {
         if let View::Code(view) = &self.view {
+            let from = self.session_home(&view.id, cx);
             for up in self.uploading.iter_mut().filter(|up| up.view.is_empty()) {
                 up.view = view.id.clone();
+                up.from = from.clone();
             }
         }
     }
@@ -110,13 +131,15 @@ impl Workspace {
         }
         let open = matches!(&self.view, View::Code(view) if view.id == up.view);
         if !open {
-            // Another view is open: a session message's text goes to the clipboard, so it is never lost. A new
-            // session's start keeps its own text (its Try again and Edit).
-            if !up.view.starts_with("draft-") && !up.text.trim().is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(up.text));
-                self.composer.edit(cx, |composer, _| {
-                    composer.note = Some("The files did not send; the message's text is on the clipboard.".into())
-                });
+            // Another view is open: a session message goes back to that session's own draft, so it is never lost and
+            // never lands in the open composer. A new session's start keeps its own text (its Try again and Edit).
+            if !up.view.starts_with("draft-") {
+                let note = if matches!(outcome, Outcome::Cancelled(_)) {
+                    CANCELLED
+                } else {
+                    FILES_FAILED
+                };
+                self.put_back_elsewhere(&up.view, up.from, up.text, kept(up.draft), note, window, cx);
             }
             return;
         }
@@ -145,35 +168,35 @@ impl Workspace {
     }
 
     /// A message the core did not take (`CodeEvent::Unsent`): its text and files go back to the composer of its open
-    /// session, ahead of what was typed since, with the reason under it. With another session open, the text goes to
-    /// the clipboard instead, so it is never lost. Files that failed in pieces were put back already (`upload_ended`).
+    /// session, ahead of what was typed since, with the reason under it. With another session open, they go back to that
+    /// session's own draft (`put_back_elsewhere`). `from`: where it was sent from, when that was noted. Files that
+    /// failed in pieces were put back already (`upload_ended`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn unsent(
         &mut self,
         thread_id: &str,
+        from: Option<Home>,
         text: String,
         attachments: Draft,
         error: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let error = in_words(error);
+        let open = matches!(&self.view, View::Code(view) if view.id == thread_id && view.pending.is_none());
         let upload = attachments.upload.as_ref().and_then(|run| run.outcome());
         if let Some(outcome) = upload
             && outcome != Outcome::Uploaded
         {
-            if !matches!(outcome, Outcome::Cancelled(_)) {
+            // `upload_ended` put the message back already. Its reason shows only in its own session.
+            if open && !matches!(outcome, Outcome::Cancelled(_)) {
                 self.composer.edit(cx, |composer, _| composer.note = Some(error.into()));
             }
             return;
         }
-        let open = matches!(&self.view, View::Code(view) if view.id == thread_id && view.pending.is_none());
         if !open {
-            if !text.trim().is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-            self.composer.set_note(
-                Some(format!("{error} The message was not sent; its text is on the clipboard.").into()),
-                cx,
-            );
+            let note = format!("{error} The message was not sent; it is back in this draft.");
+            self.put_back_elsewhere(thread_id, from, text, kept(attachments), &note, window, cx);
             return;
         }
         self.draft = ahead(kept(attachments), std::mem::take(&mut self.draft));
@@ -187,6 +210,126 @@ impl Workspace {
         self.composer.edit(cx, |composer, _| {
             composer.note = Some(format!("{error} The message was not sent; it is back in the composer.").into())
         });
+    }
+
+    /// A message a cloud machine refused while its session is open stays at the transcript's end with "Not sent", why,
+    /// Try again and Edit (`cloud_outgoing.rs`), so it never jumps into the composer. Elsewhere, or when its files
+    /// failed, it goes back as any refused message ([`Workspace::unsent`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cloud_unsent(
+        &mut self,
+        thread_id: &str,
+        from: Option<Home>,
+        text: String,
+        attachments: Draft,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = matches!(&self.view, View::Code(view) if view.id == thread_id && view.pending.is_none());
+        let uploaded = attachments
+            .upload
+            .as_ref()
+            .and_then(|run| run.outcome())
+            .is_none_or(|outcome| outcome == Outcome::Uploaded);
+        if !open || !uploaded {
+            self.unsent(thread_id, from, text, attachments, error, window, cx);
+            return;
+        }
+        let refused = nexus_desktop_sessions::held_back::Refused {
+            text,
+            attachments: kept(attachments),
+            error: in_words(error),
+        };
+        self.cloud_ui.held.refuse(thread_id, refused);
+        cx.notify();
+    }
+
+    /// Try again on refused message `ix` of the open session: it goes as a new send, with a new id, where a new send
+    /// would show. Behind a message on its way, it waits here as a new send would (`outgoing.rs`).
+    pub(super) fn retry_refused(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let View::Code(view) = &self.view else {
+            return;
+        };
+        let after = crate::outgoing::last_logged(view.loaded, &view.blocks);
+        let Some((runs, route)) = self.routed(&view.id) else {
+            return;
+        };
+        let id = route.thread().to_string();
+        let Some(message) = self.cloud_ui.held.take_refused(&id, ix) else {
+            return;
+        };
+        let queued = self.code_running();
+        if let Some((text, attachments)) = self.hold_behind(&id, message.text, message.attachments, queued) {
+            let message_id = nexus_desktop_sessions::send_once::new_id();
+            let place = self.cloud_ui.sessions.outgoing().place_for(&id, queued);
+            self.sending(&id, message_id.clone(), text.clone(), after, place, cx);
+            runs.send(&route, message_id, text, attachments, queued);
+        }
+        cx.notify();
+    }
+
+    /// Edit on refused message `ix` of the open session: it goes back to the composer, ahead of what is typed there.
+    pub(super) fn edit_refused(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let View::Code(view) = &self.view else {
+            return;
+        };
+        let id = view.id.clone();
+        let Some(message) = self.cloud_ui.held.take_refused(&id, ix) else {
+            return;
+        };
+        self.draft = ahead(message.attachments, std::mem::take(&mut self.draft));
+        let typed = self.composer.text.read(cx).value().to_string();
+        if let Some(value) = restored(&message.text, &typed) {
+            self.composer
+                .text
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+            self.composer.edit(cx, |composer, _| composer.empty = false);
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// A message session `thread_id` did not take, while another place is open: back in that session's own draft,
+    /// with `note` under it there. Sent `from` another account than the one here now, it waits for that account
+    /// (`drafts/returned.rs`). Only with no draft store at all (no account yet) does it go ahead of the open composer's
+    /// text, as the last place where it is not lost. The clipboard is never written: it holds what the person copied.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_back_elsewhere(
+        &mut self,
+        thread_id: &str,
+        from: Option<Home>,
+        text: String,
+        attachments: Draft,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        if let Some(from) = from.filter(|from| self.is_elsewhere(from, cx)) {
+            let draft = ParkedDraft {
+                text,
+                images: attachments.images,
+                files: attachments.files,
+                problem: None,
+            };
+            self.keep_for(from, draft, cx);
+            return;
+        }
+        if self.return_to_session_draft(thread_id, text.clone(), attachments.clone(), note, window, cx) {
+            return;
+        }
+        self.draft = ahead(attachments, std::mem::take(&mut self.draft));
+        let typed = self.composer.text.read(cx).value().to_string();
+        if let Some(value) = restored(&text, &typed) {
+            self.composer
+                .text
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+            self.composer.edit(cx, |composer, _| composer.empty = false);
+        }
+        self.composer.set_note(Some(note.to_string().into()), cx);
     }
 
     /// The sent message's files, over the composer, while they go up.
@@ -218,6 +361,11 @@ impl Workspace {
         )
     }
 }
+
+// Linux only, as the service tests whose fixture it shares (`first_connection_tests`).
+#[cfg(all(test, target_os = "linux"))]
+#[path = "unsent_tests.rs"]
+mod unsent_tests;
 
 #[cfg(test)]
 mod tests {
@@ -276,6 +424,7 @@ mod tests {
             workspace.composer.edit(cx, |composer, _| composer.empty = false);
             workspace.uploading = vec![super::Uploading {
                 view: "thread-1".into(),
+                from: None,
                 text: "look at these logs".into(),
                 draft: Draft {
                     files: vec![file(1, "big.log")],
@@ -293,18 +442,20 @@ mod tests {
         });
     }
 
-    /// A failed send of large files from a session that is no longer open puts its text on the clipboard,
-    /// as a message the core did not take does (`unsent`). It was dropped.
+    /// A failed send of large files from a session that is no longer open keeps its text, and leaves the clipboard
+    /// alone. It was dropped once, then written over what the person had copied.
     #[gpui_kit::test]
-    fn a_failure_in_a_closed_session_puts_the_text_on_the_clipboard(cx: &mut gpui_kit::TestAppContext) {
+    fn a_failure_in_a_closed_session_keeps_the_text_and_leaves_the_clipboard(cx: &mut gpui_kit::TestAppContext) {
         use super::super::View;
         use nexus_workbench::attachment_upload::Outcome;
 
         let (workspace, cx) = workspace(cx);
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.view = View::Chat;
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("copied by the person".into()));
             workspace.uploading = vec![super::Uploading {
                 view: "thread-1".into(),
+                from: None,
                 text: "look at these logs".into(),
                 draft: Draft {
                     files: vec![file(1, "big.log")],
@@ -316,7 +467,12 @@ mod tests {
 
             assert!(!workspace.uploading());
             let copied = cx.read_from_clipboard().and_then(|item| item.text());
-            assert_eq!(copied.as_deref(), Some("look at these logs"));
+            assert_eq!(copied.as_deref(), Some("copied by the person"));
+            // This fixture has no draft store, so the text goes to the one composer there is
+            // (`unsent_tests.rs` covers the session's own draft).
+            assert!(workspace.session_draft_owner("thread-1", cx).is_none());
+            assert_eq!(workspace.composer.text.read(cx).value().as_str(), "look at these logs");
+            assert_eq!(workspace.draft.files.len(), 1, "the file is kept too");
         });
     }
 
@@ -330,6 +486,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.uploading = vec![super::Uploading {
                 view: "thread-1".into(),
+                from: None,
                 text: "look at these logs".into(),
                 draft: Draft::default(),
                 run: Arc::default(),
@@ -364,6 +521,7 @@ mod tests {
             workspace.view = View::Code(view);
             workspace.uploading = vec![super::Uploading {
                 view: id.clone(),
+                from: None,
                 text: "start here".into(),
                 draft,
                 run: Arc::default(),

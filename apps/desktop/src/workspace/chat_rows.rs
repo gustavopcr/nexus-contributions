@@ -6,22 +6,22 @@ use crate::workspace::MenuTrigger;
 use crate::workspace::menu_item_hover;
 use crate::workspace::overlay::{Overlay, OverlaySlot};
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::Value;
 
 use super::code_dock::menu_box;
-use super::sidebar::{ROW, ROW_TEXT, small_button, state_slot, status_mark, thread_row};
+use super::sidebar::{ROW, ROW_TEXT, small_button};
 use super::sidebar::{Sidebar, SidebarEvent};
 use super::{View, Workspace, glyph};
-use crate::code::{self, Status};
+use crate::code;
 use crate::gateway::Verb;
 use crate::model::SessionSummary;
 use crate::motion;
 use crate::pages::fetch;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// The chat row whose menu is open.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +65,9 @@ impl Workspace {
                 .child(div().flex_1().min_w(px(0.)).child(form.clone()))
                 .into_any_element();
         }
-        let selected = matches!(self.view, View::Chat) && self.open_chat.head(cx).is(&session.id);
+        // The new design lists chats beside the channels: a channel on screen is the one row selected.
+        let covered = crate::paths::new_design() && self.org_scope.active_board().is_some();
+        let selected = !covered && matches!(self.view, View::Chat) && self.open_chat.head(cx).is(&session.id);
         let menu_open = self.overlay.row_menu().is_some_and(|menu| menu.id == session.id);
         let open_menu = {
             let id = session.id.clone();
@@ -101,48 +103,17 @@ impl Workspace {
                 move |this, _, cx| open_menu(this, cx),
             )
         };
-        let state = if self.chat_answering(&session.id, cx) {
-            Status::Running
-        } else {
-            Status::Idle
-        };
-        let actions_open = menu_open || sb.hovered_chat.as_deref() == Some(session.id.as_str());
-        // A chat at rest is done: no mark, as the canon's finished rows.
-        let tail = h_flex().flex_none().h_full().items_center().child(if actions_open {
-            more.into_any_element()
-        } else {
-            state_slot((state == Status::Running).then(|| status_mark(&session.id, state, palette))).into_any_element()
-        });
         let clicked = session.clone();
-        thread_row(
-            SharedString::from(format!("chat-{}", session.id)),
-            session.title.clone().into(),
-            None,
-            None,
-            None,
+        nexus_desktop_sidebar::chat_rows::chat_row(
+            sb,
+            session,
             selected,
-            false,
-            true,
-            None,
+            self.chat_answering(&session.id, cx),
+            menu_open,
+            Some(more.into_any_element()),
+            indented,
             palette,
         )
-        .on_hover({
-            let id = session.id.clone();
-            sb.on(move |sb, hovered: &bool, _, cx| {
-                if *hovered {
-                    sb.hovered_chat = Some(id.clone());
-                    // Reading the chat ahead is the window's work (`preload_chat`).
-                    cx.emit(SidebarEvent::PreloadChat(id.clone()));
-                } else if sb.hovered_chat.as_ref() == Some(&id) {
-                    sb.hovered_chat = None;
-                }
-                cx.notify();
-            })
-        })
-        .relative()
-        // Under a group's head the indent sits inside the row, so its pill runs the full width.
-        .when(indented, |row| row.pl(px(super::sidebar::SESSION_INDENT)))
-        .child(tail)
         .on_click(sb.ask(SidebarEvent::OpenChat(clicked)))
         .on_mouse_down(
             MouseButton::Right,
@@ -175,6 +146,8 @@ impl Workspace {
         let id = session.id.clone();
         let mut body = menu_box(SharedString::from(format!("chat-row-menu-{id}")), 220., palette)
             .text_size(px(ROW_TEXT))
+            // The menu is inside its row: a press here must not move focus to the row.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 this.overlay.close_row_menu();
                 cx.notify();
@@ -454,7 +427,7 @@ impl Workspace {
             palette,
         )
         .debug_selector(|| "archived-project-unarchive".into())
-        .tooltip(|window, cx| Tooltip::new("Unarchive project").build(window, cx))
+        .tip_icon("Unarchive project")
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.update_project(id.clone(), None, Some(false), cx);
@@ -474,7 +447,7 @@ impl Workspace {
                 palette,
             )
             .debug_selector(|| "archived-project-delete".into())
-            .tooltip(|window, cx| Tooltip::new("Delete project").build(window, cx))
+            .aria_label("Delete project")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.ask_delete_project(&id, cx);

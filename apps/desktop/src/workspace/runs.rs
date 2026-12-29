@@ -19,6 +19,14 @@ use crate::code_run::{CodeEvent, CodeRunner};
 pub(crate) use nexus_desktop_sessions::runs::{Relay, Runs, Source};
 
 impl Workspace {
+    /// A command answered: the queued rows take presses again. While a Send now or take back is out, the row dims and
+    /// a second press does nothing (`Dock::acting`); a failure note passes over the composer (`ComposerFrame::pass_note`).
+    pub(super) fn queue_actions_answered(&mut self) {
+        if let View::Code(view) = &mut self.view {
+            view.dock.acting.clear();
+        }
+    }
+
     /// The commands for session or project `id`: its server's, else this computer's runner (None while the Nexus app
     /// holds this computer's sessions).
     pub(super) fn runs(&self, id: &str) -> Option<Runs> {
@@ -85,7 +93,11 @@ impl Workspace {
         inbox_marks::ensure(self.session_notice_scope(cx).as_deref(), cx);
         self.load_diff_comments(cx);
         match &self.runner {
-            Some(runner) => runner.set_scope(scope.as_str()),
+            Some(runner) => {
+                crate::windows::acp_review::set_runner_scope(runner, scope.as_str(), cx);
+                self.set_session_setup_target(runner, scope.as_str(), cx);
+            }
+
             None => self.try_run_code(window, cx),
         }
         // While the runner's start opens the store, the start brings the schema up to date. A second writer here
@@ -98,7 +110,8 @@ impl Workspace {
                 .detach();
         }
         match CodeStore::open(scope) {
-            Ok(mut store) => {
+            Ok(store) => {
+                let mut store = store.map(|store| store.seen_by(self.gateway.signed_in_as()));
                 if self.byo_entry()
                     && matches!(self.auth, Auth::SignedIn)
                     && let Some(store) = &mut store
@@ -114,6 +127,8 @@ impl Workspace {
             }
         }
         self.refresh_code(cx);
+        // Agents an update stopped with the person's confirmation go on now that this scope's runner is here.
+        self.continue_confirmed_update_agents(cx);
     }
 
     /// Try the store's lock once, and run the Code sessions here when it is taken. With the app shell, the store opens
@@ -145,6 +160,7 @@ impl Workspace {
             self.read_agents_here(cx);
             return;
         };
+        self.set_session_setup_target(&runner, &scope, cx);
         self.runner = Some(runner);
         self._take_over = None;
         // This computer's sessions can be asked who controlled them now (`controlled_from.rs`), and a tool request
@@ -158,13 +174,38 @@ impl Workspace {
         read_only::took_over(window, cx);
     }
 
+    pub(super) fn set_session_setup_target(&self, runner: &Rc<CodeRunner>, scope: &str, cx: &mut App) {
+        let target = self
+            .account_gateway()
+            .zip(self.org_scope.account(cx))
+            .filter(|(gateway, account)| scope == format!("{}|{}", gateway.url(), account.org));
+        let Some((gateway, account)) = target else {
+            runner.set_mcp_setup_target(scope, None);
+            return;
+        };
+        let accepted = self.gateway_account_authority.as_ref().and_then(|execution| {
+            crate::windows::acp_review::canonical_account(gateway.url(), execution, cx)
+                .map(|canonical| (execution, canonical))
+        });
+        // The composer and ACP review share the same app backend.
+        let mcp_account = accepted.as_ref().map_or(&gateway, |(_, canonical)| canonical);
+        let mcp_target = (!account.org_name.is_empty()).then(|| (mcp_account.clone(), account.org_name.clone()));
+        runner.set_mcp_setup_target(scope, mcp_target);
+        if !self.panel
+            && let Some((execution, canonical)) = accepted
+        {
+            let account = account.clone();
+            crate::windows::acp_review::account_read(runner, scope, &account, execution, canonical, cx);
+        }
+    }
+
     /// Another window started the runner (`windows.rs`): this one runs the sessions too, no longer read-only.
     pub(crate) fn adopt_runner(&mut self, runner: Rc<CodeRunner>, window: &mut Window, cx: &mut Context<Self>) {
         if self.runner.is_some() {
             return;
         }
         if let Some(scope) = &self.code_scope {
-            runner.set_scope(scope);
+            crate::windows::acp_review::set_runner_scope(&runner, scope, cx);
         }
         self.owner = self.owner.tried(Ok(()), std::time::Instant::now());
         self.runner = Some(runner);
@@ -183,6 +224,8 @@ impl Workspace {
         // The new session form asked for this before the runner was here (`open_new_code_form`).
         self.refresh_auto_route(cx);
         self.update_code_blocker();
+        // Links found while read-only, such as Import's, reach the store now.
+        self.link_project_folders(cx);
         cx.notify();
     }
 
@@ -285,7 +328,8 @@ impl Workspace {
             return false;
         };
         // The transcript's list follows its own end (`FollowMode::Tail`) when the tail item is measured again.
-        let text = crate::stream::text(&view.id);
+        let store = crate::stream::DraftStore::from_machine(self.machine_source.machine_of(&view.id));
+        let text = crate::stream::text(&store, &view.id);
         // What the running sub-agents are still writing, drawn at the end of their open rows.
         let running: Vec<String> = view
             .agents
@@ -293,7 +337,7 @@ impl Workspace {
             .filter(|(_, at)| at.running)
             .map(|(call, _)| call.clone())
             .collect();
-        let drafts = crate::stream::agent_texts(&view.id, running.iter().map(String::as_str));
+        let drafts = crate::stream::agent_texts(&store, &view.id, running.iter().map(String::as_str));
         let agents = view.stream_agents(drafts);
         // A spoken turn hears the answer as the agent writes it (`session_voice.rs`).
         self.code_state
@@ -304,32 +348,171 @@ impl Workspace {
 
     /// Read the projects again, this computer's then each server's, and the open Code session when it moved.
     pub(super) fn refresh_code(&mut self, cx: &mut Context<Self>) {
+        self.refresh_code_with(Self::refresh_code_overview, cx);
+    }
+
+    /// [`Self::refresh_code`], with the list read by `read_list`.
+    fn refresh_code_with(&mut self, read_list: fn(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) {
         let _span = crate::watchdog::span("Workspace::refresh_code");
         self.update_code_blocker();
-        self.refresh_code_overview(cx);
+        // The service connected, the files went or the session opened: a held send goes (`held_send.rs`).
+        self.held_send_check(cx);
+        read_list(self, cx);
         self.read_code_transcript(cx);
+        // The open side chat reads its own store too, rather than waiting for its two-second read.
+        if let Some(chat) = self.open_side_chat() {
+            chat.read(cx).store_changed();
+        }
+        super::session_result_body::discard_revoked(self, cx);
+        // A session's voice call away from its view reads its session itself (`session_voice_away.rs`).
+        super::session_voice::away::refresh(self, cx);
         if self.stream_changed(cx) {
             cx.notify();
         }
         self.sync_working();
     }
 
+    /// A message to `session` on a server or cloud machine: on a cloud machine, behind a message on its way, it stays
+    /// here, where it can still be rewritten, and goes once nothing is ahead of it (`outgoing.rs`). Files in pieces go
+    /// at once, as does any message to a server, which answers at once. Returns the message when it goes now.
+    pub(super) fn hold_behind(
+        &mut self,
+        session: &str,
+        text: String,
+        attachments: crate::attachments::Draft,
+        queued: bool,
+    ) -> Option<(String, crate::attachments::Draft)> {
+        if self.cloud_session_machine(session).is_none()
+            || attachments.sends_in_pieces()
+            || !self.cloud_ui.holds_back(session)
+        {
+            return Some((text, attachments));
+        }
+        let message = crate::cloud::waiting::Message {
+            id: 0,
+            text,
+            attachments,
+            queued,
+            ..Default::default()
+        };
+        match self.cloud_ui.held.hold_back(session, message) {
+            crate::cloud::waiting::Push::Queued => None,
+            // A full queue: this one goes now, behind the others on their way.
+            crate::cloud::waiting::Push::Full(message) | crate::cloud::waiting::Push::Late(message) => {
+                Some((message.text, message.attachments))
+            }
+        }
+    }
+
+    /// Once nothing is on its way to `session`'s machine, the next message held here behind it goes, on the queue as it
+    /// showed (`outgoing.rs`).
+    pub(super) fn flush_held_outgoing(&mut self, session: &str, cx: &mut Context<Self>) {
+        let Some((runs, route)) = self.routed(session) else {
+            return;
+        };
+        let on_its_way = self.cloud_ui.sessions.outgoing().waiting(session).next().is_some();
+        let Some(message) = self.cloud_ui.held.next(session, on_its_way) else {
+            return;
+        };
+        let after = match &self.view {
+            View::Code(view) if view.id == session => crate::outgoing::last_logged(view.loaded, &view.blocks),
+            _ => None,
+        };
+        // It keeps the id it was given while it waited here, so the answer that names it ends it (`outgoing.rs`).
+        let message_id = match message.send_id.as_str() {
+            "" => nexus_desktop_sessions::send_once::new_id(),
+            id => id.to_string(),
+        };
+        let place = super::cloud_outgoing::Place::Queue;
+        let text = message.text.clone();
+        self.sending(session, message_id.clone(), text, after, place, cx);
+        runs.send(&route, message_id, message.text, message.attachments, message.queued);
+        cx.notify();
+    }
+
+    /// [`Self::flush_held_outgoing`] for every session with messages held here. A session its machine could not reach
+    /// yet holds them until a change to the cloud sessions routes it ([`Self::cloud_event`]).
+    pub(super) fn flush_all_held(&mut self, cx: &mut Context<Self>) {
+        for session in self.cloud_ui.held.sessions() {
+            self.flush_held_outgoing(&session, cx);
+        }
+    }
+
     /// What this build's Code sessions report: read the store again, open a new session, or show a problem.
     pub(crate) fn on_code_events(&mut self, events: Vec<CodeEvent>, window: &mut Window, cx: &mut Context<Self>) {
         let _span = crate::watchdog::span("Workspace::on_code_events");
         // Streamed text alone: the open view draws it, and nothing is read again (`stream.rs`).
-        if events.iter().all(|event| matches!(event, CodeEvent::Streamed)) {
-            self.sync_stream(cx);
+        // The same for the open session's new events (`session_logs.rs`): only its transcript is read.
+        // And for a change of the list (`session_list.rs`): only the list is read.
+        if events.iter().all(|event| {
+            matches!(
+                event,
+                CodeEvent::Streamed | CodeEvent::SessionLog(_) | CodeEvent::SessionList
+            )
+        }) {
+            let open = |id: &String| matches!(&self.view, View::Code(view) if view.id == *id);
+            if events
+                .iter()
+                .any(|event| matches!(event, CodeEvent::SessionLog(id) if open(id)))
+            {
+                self.read_code_transcript(cx);
+            }
+            if events.iter().any(|event| matches!(event, CodeEvent::Streamed)) {
+                self.sync_stream(cx);
+            }
+            if events.iter().any(|event| matches!(event, CodeEvent::SessionList)) {
+                self.refresh_code_overview(cx);
+            }
             return;
         }
+        if events.iter().all(|event| {
+            matches!(
+                event,
+                CodeEvent::LocalAcpAdmissionChanged | CodeEvent::LocalAcpHistoryChanged
+            )
+        }) {
+            self.poll_custom_sidebar(
+                events
+                    .iter()
+                    .any(|event| matches!(event, CodeEvent::LocalAcpHistoryChanged)),
+                cx,
+            );
+            return;
+        }
+        // The store changed and nothing more is known: the engine may say the list itself in a moment.
+        let only_changed = events.iter().all(|event| {
+            matches!(
+                event,
+                CodeEvent::Changed | CodeEvent::Streamed | CodeEvent::SessionLog(_)
+            )
+        });
         for event in events {
             match event {
-                CodeEvent::Changed | CodeEvent::Streamed => {}
+                // A command answered: a queued row's Send now or take back is over (`queue_actions_answered`).
+                CodeEvent::Changed => self.queue_actions_answered(),
+                CodeEvent::Streamed
+                | CodeEvent::SessionLog(_)
+                | CodeEvent::SessionList
+                | CodeEvent::LocalAcpAdmissionChanged
+                | CodeEvent::LocalAcpHistoryChanged => {}
                 // The machine took a message: the session's own state follows, and its queue row goes
-                // (`cloud_outgoing.rs`).
-                CodeEvent::Sent(id) => {
-                    self.cloud_ui.sent(&id);
-                    self.cloud_ui.outgoing.answered(&id);
+                // (`outgoing.rs`). The next message held here behind it goes.
+                CodeEvent::Sent { thread_id, message_id } => {
+                    let session = thread_id.clone();
+                    super::drafts::left_from(&message_id, cx);
+                    self.cloud_event(
+                        crate::session_model::Event::Taken {
+                            session,
+                            id: message_id,
+                        },
+                        cx,
+                    );
+                    self.flush_held_outgoing(&thread_id, cx);
+                }
+                // The now line names what the message waits on (`pending_sends.rs`).
+                CodeEvent::SendStep(step) => {
+                    let (session, step) = (step.thread_id, step.step);
+                    self.cloud_event(crate::session_model::Event::Step { session, step }, cx);
                 }
                 CodeEvent::TurnEnded(id) => self.update_followed_share(&id, cx),
                 CodeEvent::AppAction(notice) => self.show_app_action(notice, cx),
@@ -339,6 +522,10 @@ impl Workspace {
                         self.record_first_local_turn();
                     }
                     self.release_pending_first_provider(&draft, cx);
+                    if self.code_form.fast_start.as_ref() == Some(&draft) {
+                        self.code_form.fast_start = None;
+                        self.start_fast(&id);
+                    }
                     if self.code_form.starting.as_ref() == Some(&draft) {
                         self.code_form.starting = None;
                         self.clear_first_provider(cx);
@@ -346,17 +533,27 @@ impl Workspace {
                         self.file_new_chat(&id);
                     }
                     if let Some(started) = self.cloud_ui.starts.take(&draft) {
+                        // Gateway's note on how the start went (`startNote`), such as a host other than the wanted
+                        // one: the start's row is gone now, so a notice says it once.
+                        if let Some(note) = started.start.run.note() {
+                            self.show_notice(note, None, nexus_desktop_core::notice::NOTICE, cx);
+                        }
                         self.place_project_start(&started.start);
-                        self.started_in_cloud(&id);
-                        if let Some(home) = started.home {
+                        self.started_in_cloud(&id, cx);
+                        // The session runs before all its first messages went: they go to it now.
+                        super::cloud_unsent::send_start_unsent(self, &id, &started.start, cx);
+                        if let Some(home) = started.home.clone() {
                             self.groups.groups.file(&id, Some(home));
                             self.save_groups();
                         }
+                        self.cloud_ui.starts.made(&id, started);
                     }
                     // Started from a section's "+": it goes in that section, even with New session opened again since.
                     self.file_section_start(&draft, &id);
                     if self.pending_created(&draft, &id, cx) {
+                        self.code_state.just_started = Some(id.clone());
                         self.rename_draft(&draft, &id, cx);
+                        self.code_state.held_send.renamed(&draft, &id);
                     }
                     self.refresh_code(cx);
                 }
@@ -372,10 +569,13 @@ impl Workspace {
                             .is_some_and(|runner| runner.owns_project_result(&scope, generation))
                     {
                         // A folder a Gateway project's set-up dialog made is that project's copy.
-                        super::project_clone_here::CloneHere::link(self, &id, cx);
+                        // Minimized, it takes nothing: its chip says Ready instead.
+                        let opens = super::project_clone_here::CloneHere::link(self, &id, cx);
                         // Its head joins the list wherever its order puts it: the list scrolls to it.
                         self.sidebar.edit(cx, |sidebar, cx| sidebar.reveal(&id, cx));
-                        self.open_new_code_in(id, window, cx);
+                        if opens {
+                            self.open_new_code_in(id, window, cx);
+                        }
                     } else {
                         self.project_add_refused("The project was added, but the active workspace changed.", cx);
                     }
@@ -387,6 +587,7 @@ impl Workspace {
                 CodeEvent::Cloned(cloned) => self.cloned(cloned, window, cx),
                 CodeEvent::Agents(agents) => {
                     self.code_agents = agents;
+                    self.default_to_installed_agent();
                     self.refresh_auto_route(cx);
                 }
                 // Read with the sign-in it names: another organization's answer, landing after a switch, is dropped.
@@ -401,14 +602,28 @@ impl Workspace {
                 }
                 CodeEvent::Unsent {
                     thread_id,
+                    message_id,
                     text,
                     attachments,
                     error,
                 } => {
-                    self.cloud_ui.outgoing.answered(&thread_id);
+                    // A refusal of a message in the outbox stays in the transcript (`cloud_outgoing.rs`).
+                    let outbox = message_id
+                        .as_deref()
+                        .is_some_and(|id| self.cloud_ui.sessions.outgoing().waits(id));
+                    let from = message_id.as_deref().and_then(|id| super::drafts::left_from(id, cx));
+                    if let Some(id) = message_id {
+                        let session = thread_id.clone();
+                        self.cloud_event(crate::session_model::Event::Refused { session, id }, cx);
+                    }
                     self.code_state.voice.unsent(&thread_id, cx);
-                    self.cloud_ui.unsent(&thread_id);
-                    self.unsent(&thread_id, text, attachments, error, window, cx)
+                    if outbox {
+                        self.cloud_unsent(&thread_id, from, text, attachments, error, window, cx);
+                    } else {
+                        self.unsent(&thread_id, from, text, attachments, error, window, cx);
+                    }
+                    // Those held behind it go on, as they would have had they gone with it.
+                    self.flush_held_outgoing(&thread_id, cx);
                 }
                 CodeEvent::StartFailed { draft, error } => {
                     // A spoken first prompt hears that its session did not start (`session_voice.rs`).
@@ -470,17 +685,26 @@ impl Workspace {
                     }
                 }
                 // Another command's failure (approve, stop, rename, the agents' list): a note. A start goes on.
-                // Its note passes: it answers one action, not what the person writes.
+                // Its note passes: it answers one action, not what the person writes. A queued row's Send now or
+                // take back that failed can be pressed again (`queue_actions_answered`).
+                // A refused start's note says where the message goes and stays: the failure is a notice instead.
                 CodeEvent::Failed(error) => {
-                    // A queued chip's Send now or take back that failed can be pressed again.
-                    if let View::Code(view) = &mut self.view {
-                        view.dock.acting.clear();
+                    self.queue_actions_answered();
+                    let shown = self.composer.state(cx).note.clone();
+                    if shown.is_some_and(|note| self.is_start_refusal(&note)) {
+                        self.show_notice(error, None, nexus_desktop_core::notice::NOTICE, cx);
+                    } else {
+                        self.composer.pass_note(error, cx);
                     }
-                    self.composer.pass_note(error, cx);
                 }
             }
         }
-        self.refresh_code(cx);
+        super::cloud_saved::SavedStarts::sync(self);
+        if only_changed {
+            self.refresh_code_with(Self::refresh_after_engine, cx);
+        } else {
+            self.refresh_code(cx);
+        }
         // A request for a secret opened or closed (`secret_card.rs`); a consent prompt shows at the next draw.
         self.follow_secret_request(window, cx);
         self.dock_request_changed(cx);

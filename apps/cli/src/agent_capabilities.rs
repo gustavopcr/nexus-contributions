@@ -106,6 +106,19 @@ fn exports_to_session(agent: Agent) -> bool {
     in_env || in_args
 }
 
+/// Agents in the default CLI build, in catalog order.
+#[cfg(test)]
+pub(crate) const SHIPPED_AGENTS: &[Agent] = &[
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Antigravity,
+    Agent::Opencode,
+    Agent::Grok,
+    Agent::Copilot,
+    Agent::Vibe,
+    Agent::Muse,
+];
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -126,12 +139,13 @@ mod tests {
     fn row(agent: Agent, access: Value) -> Value {
         let entry = agent.entry();
         let capabilities = capabilities(agent);
-        // kit keeps the arguments before the id (`--resume`); the entry writes the id's place (`--resume {id}`).
+        // Kit keeps the arguments before the id. The entry also writes the id's place.
         let resume = entry
             .session
             .resume
-            .strip_suffix(" {id}")
-            .expect("the entry's resume arguments end with the id");
+            .strip_suffix("{id}")
+            .expect("the entry's resume arguments end with the id")
+            .trim_end();
         json!({
             "access": access,
             "executable": entry.identity.executable,
@@ -154,6 +168,7 @@ mod tests {
         let agents: Vec<Value> = Agent::ALL
             .into_iter()
             .zip(access)
+            .filter(|(agent, _)| SHIPPED_AGENTS.contains(agent))
             .map(|(agent, access)| row(agent, access))
             .collect();
         let fixture = json!({
@@ -163,29 +178,40 @@ mod tests {
         serde_json::to_string_pretty(&fixture).expect("JSON") + "\n"
     }
 
+    #[cfg(not(feature = "muse"))]
+    #[test]
+    fn build_without_muse_cannot_offer_it() {
+        assert!(Agent::Muse.entry().session.platforms.is_empty());
+        assert!(Agent::parse("muse").is_none());
+        assert!(nexus_workbench::event::SessionAgent::parse("muse").is_none());
+    }
+
     /// `kit/fixtures/agent-capabilities.json` is what Rust computes. With `AGENT_CAPABILITIES_BLESS=1` the test
-    /// writes it; without, a difference fails and names that command. The fixture is the shared contract and lists
-    /// Grok; a build without nexus-agents' `grok` feature compares it without Grok's row, and does not bless it.
+    /// writes it. A build with fewer agents compares only their rows and does not bless the fixture.
     #[test]
     fn kit_fixture_matches_the_computed_capabilities() {
         let path = fixture_path();
         let computed = fixture();
-        let grok = Agent::ALL.contains(&Agent::Grok);
+        let ships_all = SHIPPED_AGENTS.iter().all(|agent| Agent::ALL.contains(agent));
         if std::env::var(BLESS).is_ok_and(|value| value == "1") {
-            assert!(grok, "bless the fixture with the default CLI features");
+            assert!(ships_all, "bless the fixture with the default CLI features");
             std::fs::write(&path, &computed).expect("write the fixture");
             return;
         }
         // A missing file fails here by name, not as a stale one: CI's sparse checkout must list it.
         let stored = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let stored = if grok {
+        let stored = if ships_all {
             stored
         } else {
             let mut fixture: Value = serde_json::from_str(&stored).expect("the fixture is JSON");
             fixture["agents"]
                 .as_array_mut()
                 .expect("the fixture's agents")
-                .retain(|row| row["executable"] != Agent::Grok.command());
+                .retain(|row| {
+                    !SHIPPED_AGENTS
+                        .iter()
+                        .any(|agent| row["access"]["agent"] == agent.as_str() && !Agent::ALL.contains(agent))
+                });
             serde_json::to_string_pretty(&fixture).expect("JSON") + "\n"
         };
         assert!(
@@ -211,11 +237,16 @@ mod tests {
         assert_eq!(of(Agent::Opencode), (None, None));
     }
 
-    /// Claude Code and Codex keep a session log: their transcripts have readers. Antigravity's conversations are
-    /// databases.
+    /// Every agent keeps a session log: its transcript has a reader (agy's is its conversation database, OpenCode's is
+    /// its server, and Grok's is its updates file). Grok is listed only with nexus-workbench's `grok` feature.
     #[test]
     fn session_logs_follow_the_transcript_readers() {
-        assert_eq!(agent_ids(|capabilities| capabilities.session_log, "|"), "claude|codex");
+        let expected = if cfg!(feature = "grok") {
+            "claude|codex|antigravity|opencode|grok"
+        } else {
+            "claude|codex|antigravity|opencode"
+        };
+        assert_eq!(agent_ids(|capabilities| capabilities.session_log, "|"), expected);
     }
 
     /// These launchers accept the prompt that Review hands off.

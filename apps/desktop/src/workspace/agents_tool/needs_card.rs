@@ -57,6 +57,11 @@ impl Workspace {
         let waited = crew_fold::elapsed((now - model::waiting_since(node)).max(0));
         let linked = (node.kind == AgentKind::Linked).then(|| node.id.clone());
         let open = node.id.clone();
+        let in_place = subsession_controls::session_of(node).is_some()
+            && node
+                .needs
+                .first()
+                .is_some_and(|need| crew_fold::answers_in_place(node.provider, need));
         let card = v_flex()
             .id(SharedString::from(format!("needs-card-{id}")))
             .debug_selector({
@@ -93,7 +98,12 @@ impl Workspace {
                 div()
                     .pl(px(24.))
                     .min_w(px(0.))
-                    .truncate()
+                    // What Allow would run shows whole, on as many rows as it takes.
+                    .when(!in_place, |line| line.truncate())
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("needs-line-{id}")
+                    })
                     .text_size(px(12.))
                     .text_color(p.muted)
                     .child(model::need_line(node)),
@@ -133,29 +143,35 @@ impl Workspace {
                         .bg(p.background)
                         .on_click(answer(Decision::Deny)),
                 )
-                .child(
+                .child(crate::ui::aimed::aimed(
+                    "needs-allow",
+                    &request,
                     text_button(SharedString::from(format!("needs-allow-{id}")), "Allow once", true, p)
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("needs-allow-{id}")
+                        })
                         .bg(p.background)
                         .on_click(answer(Decision::Allow)),
-                );
+                ));
         }
+        let label = if node.needs.first().is_some_and(|need| need.requires_review()) {
+            "Open"
+        } else {
+            "Answer in conversation"
+        };
         row.child(
-            text_button(
-                SharedString::from(format!("needs-answer-{id}")),
-                "Answer in conversation",
-                true,
-                p,
-            )
-            .bg(p.background)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                if let Some(id) = &linked {
-                    // #778: switch to open_subsession_beside
-                    this.select_agent(id.clone(), cx);
-                } else {
-                    this.answer_in_conversation(window, cx);
-                }
-            })),
+            text_button(SharedString::from(format!("needs-answer-{id}")), label, true, p)
+                .bg(p.background)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(id) = &linked {
+                        // #778: switch to open_subsession_beside
+                        this.select_agent(id.clone(), cx);
+                    } else {
+                        this.answer_in_conversation(window, cx);
+                    }
+                })),
         )
     }
 }

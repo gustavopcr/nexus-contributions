@@ -1,7 +1,6 @@
-//! The New session question about a project's own Claude settings or OpenCode config (`nexus_workbench::claude_trust`).
-//! Until the person trusts the project, its Claude and OpenCode sessions load only the person's own settings. The
-//! question shows once, as the first item of the setup strip (`start_blockers.rs`), only for Claude and OpenCode and
-//! only when the chosen agent's project settings would turn something on.
+//! The New session question about a project's own agent settings (`nexus_workbench::claude_trust`).
+//! Claude, OpenCode and Muse Code use only the person's settings until the person trusts the project.
+//! The setup strip asks once when the chosen agent's project settings would turn something on.
 //! Choose Trust or Don't trust. Use the sidebar project menu to change the answer later.
 //!
 //! The answer is read from the project's own runner (this computer's, or its server's) when New session opens or the
@@ -37,6 +36,8 @@ pub(super) struct Asks {
     pub(super) notice_reads: HashSet<String>,
     /// The same project menu's Memory row: each project's shared memory choice (`project_memory_menu.rs`).
     pub(super) memory: super::project_memory_menu::MemoryMenu,
+    /// Trust carried to cloud copies of a Gateway project (`trust_carry.rs`).
+    pub(super) carry: super::trust_carry::TrustCarry,
 }
 
 pub(super) async fn trust_reply(answer: oneshot::Receiver<Result<Value, String>>) -> Result<ClaudeTrust, String> {
@@ -59,8 +60,7 @@ pub(super) fn question(trust: &ClaudeTrust, agent: SessionAgent) -> Option<(Stri
 }
 
 impl Workspace {
-    /// The New session form's local project, when its own settings matter: a Claude or OpenCode session that does not
-    /// run on Cloud.
+    /// The New session form's local project, when the agent limits project settings.
     fn claude_trust_project(&self) -> Option<&str> {
         let limited = ClaudeTrust::default().found_for(self.code_form.agent).is_some();
         (matches!(self.view, View::NewCode) && !self.cloud_ui.on && limited)
@@ -215,6 +215,10 @@ impl Workspace {
                     this.claude_trust.saving.remove(&id);
                     match result {
                         Ok(answer) => {
+                            if answer.trusted == Some(true) {
+                                // A folder here may now carry its trust to a cloud copy (`trust_carry.rs`).
+                                this.claude_trust.carry.recheck();
+                            }
                             this.claude_trust.read.insert(id.clone(), answer);
                         }
                         Err(error) if from_menu => {
@@ -269,7 +273,9 @@ impl Workspace {
             .find(|server| server.id == machine)
             .map(|server| server.name.clone())
             .or_else(|| {
-                self.cloud_machines
+                self.cloud_ui
+                    .sessions
+                    .machines()
                     .iter()
                     .find(|cloud| cloud.id == machine)
                     .map(|cloud| cloud.label(crate::machines::Room::Compact))
@@ -325,12 +331,12 @@ mod tests {
     fn asks_opencode_about_its_own_config() {
         let waiting = ClaudeTrust {
             trusted: None,
-            found: Found::default(),
             opencode: Found {
                 mcp_servers: 1,
                 plugins: 2,
                 ..Found::default()
             },
+            ..ClaudeTrust::default()
         };
         assert_eq!(question(&waiting, SessionAgent::Claude), None);
         let (title, text) = question(&waiting, SessionAgent::Opencode).expect("a question");

@@ -127,7 +127,7 @@ async fn a_hung_host_times_out_once_for_all_waiters_and_keeps_cached_usage() {
 async fn a_report_worker_survives_a_cancelled_waiter_and_remains_single_flight_past_cooldown() {
     let (workbench, host) = workbench();
     host.used.store(5, Ordering::SeqCst);
-    let first = tokio::spawn({
+    let first = nexus_task::spawn({
         let workbench = workbench.clone();
         async move { codex(&workbench).await }
     });
@@ -400,7 +400,7 @@ fn subscription_session(
         fn open(&mut self) -> Vec<Out> {
             vec![]
         }
-        fn say(&mut self, _: Say) -> Vec<Out> {
+        fn say_with_seq(&mut self, _: Say, _seq: Option<i64>) -> Vec<Out> {
             vec![]
         }
         fn read(&mut self, _: &str) -> Vec<Out> {
@@ -451,14 +451,14 @@ async fn a_refusal_keeps_its_reset_when_rotation_offers_an_alternate_account() {
                 weekly_resets: None,
                 refused: true,
                 resets_at: Some(resets_at),
+                past_plan: None,
             },
         )
         .expect("handle the rate-limit refusal");
     assert_eq!(
         workbench
             .limit_stop(&thread.summary.id, Some(resets_at))
-            .expect("compute the existing rotation stop")
-            .resets_at,
+            .expect("compute the existing rotation stop"),
         None
     );
     let report = workbench
@@ -501,6 +501,7 @@ async fn a_refusal_binds_to_the_window_in_the_refusing_event() {
                 weekly_resets: resets_at,
                 refused: true,
                 resets_at,
+                past_plan: None,
             },
         )
         .expect("handle the provider refusal");
@@ -541,6 +542,7 @@ async fn an_undated_codex_probe_cannot_clear_an_unknown_window_refusal() {
                 weekly_resets: None,
                 refused: true,
                 resets_at: None,
+                past_plan: None,
             },
         )
         .expect("handle the refusal with no window");
@@ -571,11 +573,11 @@ async fn codex(workbench: &Workbench) -> Status {
 #[tokio::test(start_paused = true)]
 async fn concurrent_reports_share_one_host_read_and_all_filters_share_the_cooldown() {
     let (workbench, host) = workbench();
-    let first = tokio::spawn({
+    let first = nexus_task::spawn({
         let wb = workbench.clone();
         async move { codex(&wb).await }
     });
-    let second = tokio::spawn({
+    let second = nexus_task::spawn({
         let wb = workbench.clone();
         async move {
             wb.usage_report(Some(SessionAgent::Claude), Some("opus"), None)
@@ -610,7 +612,7 @@ async fn reset_drops_the_old_window_and_discards_a_pre_reset_read_in_flight() {
     host.replies.add_permits(1);
     assert_eq!(codex(&workbench).await, Status::Exhausted);
 
-    let rotation = tokio::spawn({
+    let rotation = nexus_task::spawn({
         let wb = workbench.clone();
         async move { wb.read_plans_for_rotation().await }
     });
@@ -649,6 +651,7 @@ async fn a_reset_ends_the_old_stop_and_a_later_refusal_can_stop_the_login_again(
     thread.summary.limited = Some(LimitStop {
         resets_at: Some(at + 3_600_000),
         scheduled: false,
+        credits: false,
     });
     let id = &thread.summary.id;
     let turn = |turn_id: &str| WbEvent::TurnEnd {

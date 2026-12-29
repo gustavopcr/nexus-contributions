@@ -2,12 +2,12 @@
 //! (filled, secondary, quiet). Settings, the command tray and every other page draw their buttons with these.
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::palette::Palette;
+use crate::tooltip::Tip as _;
 
 /// The height of every button and text field on a page.
 pub const CONTROL_HEIGHT: f32 = 28.;
@@ -34,15 +34,24 @@ pub fn lift(palette: Palette) -> Vec<BoxShadow> {
 }
 
 /// Keyboard focus for a page control. GPUI synthesizes clicks from Enter and Space for focused elements.
-/// A ring outside the bounds keeps layout stable, including the 33px switch.
+/// The ring is inside the bounds, so it takes no room, a card does not clip it, and the control needs no fill
+/// (`Palette::focus_ring`). A control filled with a solid colour takes `focusable_filled`.
 pub fn focusable(control: Stateful<Div>, palette: Palette) -> Stateful<Div> {
     control.tab_index(0).focus_visible(move |style| {
         style.shadow(vec![BoxShadow {
             color: palette.muted,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(2.),
-            inset: false,
+            ..palette.focus_ring_inside()
+        }])
+    })
+}
+
+/// `focusable` for a control with a solid fill, such as a primary button. Its ring is outside the bounds, where it
+/// reads against the page and not against the fill.
+pub fn focusable_filled(control: Stateful<Div>, palette: Palette) -> Stateful<Div> {
+    control.tab_index(0).focus_visible(move |style| {
+        style.shadow(vec![BoxShadow {
+            color: palette.muted,
+            ..palette.focus_ring()
         }])
     })
 }
@@ -85,7 +94,7 @@ pub fn ghost_button(id: impl Into<ElementId>, text: impl Into<SharedString>, pal
 
 /// The page's main action, filled.
 pub fn primary_button(id: impl Into<ElementId>, text: impl Into<SharedString>, palette: Palette) -> Stateful<Div> {
-    focusable(h_flex().id(id), palette)
+    focusable_filled(h_flex().id(id), palette)
         .flex_none()
         .h(px(CONTROL_HEIGHT))
         .px(px(12.))
@@ -106,6 +115,36 @@ pub fn glyph(name: impl Into<Icon>, color: Hsla) -> Icon {
     Icon::new(name).size(px(14.)).text_color(color)
 }
 
+/// `icon` in the middle of a 16px box. A list's icons differ in size; the box gives them, and the names after them,
+/// one column.
+pub fn icon_slot(icon: impl IntoElement) -> Div {
+    div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon)
+}
+
+/// A state's mark at `size`: `glyph`, except the loader turns, since a still one reads as stuck. `id` keeps the turn
+/// across frames; it is local to the nearest parent with an id.
+pub fn status_glyph(id: impl Into<ElementId>, name: Lucide, color: Hsla, size: Pixels) -> AnyElement {
+    let spins = matches!(name, Lucide::LoaderCircle);
+    let icon = glyph(name, color).size(size);
+    if !spins {
+        return icon.into_any_element();
+    }
+    icon.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(1000))
+            .repeat()
+            .with_max_fps(crate::motion::LOOP_FPS),
+        |icon, turn| icon.transform(Transformation::rotate(percentage(turn))),
+    )
+    .into_any_element()
+}
+
 /// The chevron of a group that folds: pointing right while closed, turning down as it opens (Zeron's `COLLAPSE`).
 /// `id` keeps its turn across frames; it is local to the row it sits in.
 pub fn disclosure(id: impl Into<ElementId>, open: bool, color: Hsla) -> impl IntoElement {
@@ -118,13 +157,11 @@ pub fn disclosure(id: impl Into<ElementId>, open: bool, color: Hsla) -> impl Int
     )
 }
 
-/// What "Write it" says on its button, while it writes, and in its tooltip: the Nexus app's `WRITE_IT`.
+/// What "Write it" says on its button, and while it writes: the Nexus app's `WRITE_IT`.
 pub const LABEL: &str = "Write it";
 pub const BUSY: &str = "Writing…";
-pub const TITLE: &str =
-    "Draft it from the changes with a model, through Nexus Gateway. You can edit it before sending.";
 
-/// The quiet button beside a form's submit, as the Nexus app's `wb-draft-write`.
+/// The quiet button beside a form's submit, as the Nexus app's `wb-draft-write`. `reason` says why it is off.
 pub fn write_button(
     id: &'static str,
     drafting: bool,
@@ -147,7 +184,7 @@ pub fn write_button(
                 .cursor_pointer()
                 .hover(|style| style.bg(palette.hover).text_color(palette.foreground))
         })
-        .tooltip(move |window, cx| Tooltip::new(reason.unwrap_or(TITLE)).build(window, cx))
+        .when_some(reason.filter(|_| !enabled), |button, why| button.tip_disabled(why))
         .child(if drafting { BUSY } else { LABEL })
 }
 
@@ -187,7 +224,12 @@ pub fn permission_button(
         .when(primary, |button| button.px(px(14.)))
         .map(|button| {
             if enabled {
-                focusable(button, palette)
+                let button = if primary {
+                    focusable_filled(button, palette)
+                } else {
+                    focusable(button, palette)
+                };
+                button
                     .hover(move |style| {
                         if primary {
                             style.opacity(0.88)
@@ -221,3 +263,7 @@ pub fn permission_footer(note: &'static str, actions: Div, palette: Palette) -> 
         )
         .child(actions.flex_none().ml_auto())
 }
+
+#[cfg(test)]
+#[path = "buttons_tests.rs"]
+mod tests;

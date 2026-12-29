@@ -56,7 +56,7 @@ pub(super) fn refresh_secrets(inner: &Arc<Inner>, connection: &Arc<Connection>) 
     let seq = connection.active.begin();
     let inner = Arc::downgrade(inner);
     let weak = Arc::downgrade(connection);
-    tokio::spawn(async move {
+    nexus_task::spawn(async move {
         let mut delay = Duration::ZERO;
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -80,7 +80,7 @@ pub(super) fn refresh_secrets(inner: &Arc<Inner>, connection: &Arc<Connection>) 
             .await;
             let rows: Option<Vec<secret_files::Active>> = result
                 .ok()
-                .and_then(Result::ok)
+                .and_then(|answer| answer.ok())
                 .and_then(|value| serde_json::from_value(value).ok());
             let (rows, next) = match rows {
                 Some(rows) => {

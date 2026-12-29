@@ -11,7 +11,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::super::glyph;
+use super::super::{glyph, status_glyph};
 use super::view::{failure, info_line, list, small_button};
 use super::{Dialog, Menu, ProjectPage, Target};
 use crate::models::project_create::Subject;
@@ -73,7 +73,11 @@ pub(super) fn section(head: Div, why: Option<&str>, body: impl IntoElement, pale
         .child(body)
 }
 
-/// A card row: its icon, a name over an optional quiet line, and what sits at its right.
+/// The narrowest a card row's name and quiet line get, so that a short name such as "On" still reads (#2779).
+pub(crate) const LABEL_MIN: f32 = 120.;
+
+/// A card row: its icon, a name over an optional quiet line, and what sits at its right. Its debug selector is `id`,
+/// and its name's column is `{id}-label`.
 pub(super) fn card_row(
     id: impl Into<SharedString>,
     icon: Lucide,
@@ -82,20 +86,24 @@ pub(super) fn card_row(
     palette: Palette,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
+    let label = format!("{id}-label");
     let name: SharedString = name.into();
     h_flex()
         .id(id.clone())
         .debug_selector(move || id.to_string())
+        // In a narrow pane the row's buttons go to a line of their own before the label shrinks past `LABEL_MIN`.
+        .flex_wrap()
         .min_h(px(44.))
         .px(px(12.))
         .py(px(8.))
         .gap(px(10.))
         .text_size(px(13.))
-        .child(glyph(icon, palette.icon).size(px(16.)))
+        .child(status_glyph("mark", icon, palette.icon, px(16.)))
         .child(
             v_flex()
+                .debug_selector(move || label.clone())
                 .flex_1()
-                .min_w(px(0.))
+                .min_w(px(LABEL_MIN))
                 .child(div().truncate().text_color(palette.foreground).child(name))
                 .children(detail.map(|detail| {
                     div()
@@ -137,7 +145,7 @@ impl ProjectPage {
         let local = matches!(self.target, Target::Local { .. });
         let admin = local || self.admin(cx);
         let writes_on = local || self.mode.read(cx).writes_on();
-        let mut column = v_flex().max_w(px(super::view::COLUMN));
+        let mut column = super::view::column();
         if !admin {
             column = column.child(info_line(
                 "project-general-lock",
@@ -153,6 +161,9 @@ impl ProjectPage {
             column = column
                 .child(self.render_repos(admin, writes_on, palette, cx))
                 .child(self.render_belongs(admin, palette, cx));
+            if let Some(memory) = self.render_memory(palette, cx) {
+                column = column.child(memory);
+            }
             if admin {
                 column = column.child(self.render_delete(writes_on, palette, cx));
             }

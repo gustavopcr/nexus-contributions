@@ -22,8 +22,11 @@ use crate::file_icons::FileIcon;
 use crate::palette::Palette;
 
 mod explorer_resize;
+mod pdf_quotes;
 pub mod recent;
 mod tabs;
+mod vim;
+mod vim_keys;
 use explorer_resize::MAX_EXPLORER_SHARE;
 use tabs::{SavedTabs, Tabs};
 
@@ -91,6 +94,14 @@ pub struct Files {
     _filter: Option<Subscription>,
     scroll: UniformListScrollHandle,
     _load: Option<Task<()>>,
+    /// "Vim mode" (Settings › App): IDE mode's editor takes vim's keys (`vim_keys.rs`).
+    vim_on: bool,
+    vim: vim::Vim,
+    /// The editor `vim`'s mode belongs to: another one starts in Normal mode.
+    vim_for: Option<EntityId>,
+    _vim: [Subscription; 2],
+    /// Focus reading, as the window sets it, shared with every open file (`PdfFocus`).
+    pdf_focus: std::rc::Rc<std::cell::Cell<super::file_view::PdfFocus>>,
 }
 
 impl Files {
@@ -167,6 +178,11 @@ impl Files {
             _filter: Some(events),
             scroll,
             _load: None,
+            vim_on: false,
+            vim: vim::Vim::default(),
+            vim_for: None,
+            _vim: Self::watch_vim(cx),
+            pdf_focus: Default::default(),
         };
         files.restore_tabs(state.tabs, window, cx);
         files
@@ -279,6 +295,13 @@ impl Files {
         self.ide_source(cx)?.read(cx).selected_code(window, cx)
     }
 
+    /// The selection of the PDF shown, for the window to ask the agent about (`file_view/pdf_ask.rs`).
+    pub fn ask_pdf(&self, cx: &mut Context<Self>) -> super::file_view::PdfAsk {
+        self.tabs.current().map_or(super::file_view::PdfAsk::Nothing, |view| {
+            view.update(cx, |view, _| view.ask_selection())
+        })
+    }
+
     pub fn is_ide(&self) -> bool {
         self.ide
     }
@@ -291,6 +314,37 @@ impl Files {
         if self.explorer_open != open {
             self.explorer_open = open;
             cx.notify();
+        }
+    }
+
+    /// Whether the open file is a PDF, read and shown: focus reading is for it.
+    pub fn shows_pdf(&self, cx: &App) -> bool {
+        self.tabs.current().is_some_and(|view| view.read(cx).shows_pdf())
+    }
+
+    /// Focus reading as the window offers it, or has it on (`PdfFocus`). On, the open file's tab strip hides too.
+    pub fn set_pdf_focus(&mut self, focus: super::file_view::PdfFocus, cx: &mut Context<Self>) {
+        if self.pdf_focus.replace(focus) == focus {
+            return;
+        }
+        if let Some(view) = self.tabs.current() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    /// Whether Escape belongs to the open PDF now (its find bar, a menu, a link preview, its contents' filter), before
+    /// the window's own Escape.
+    pub fn pdf_takes_escape(&self, window: &Window, cx: &App) -> bool {
+        self.tabs
+            .current()
+            .is_some_and(|view| view.read(cx).pdf_takes_escape(window, cx))
+    }
+
+    /// The open PDF's page takes the keys.
+    pub fn focus_pdf(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.current() {
+            view.update(cx, |view, cx| view.focus_pdf(window, cx));
         }
     }
 
@@ -324,6 +378,11 @@ impl Files {
         self.filter
             .as_ref()
             .is_some_and(|filter| filter.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Whether the last read failed and no file is open: there is nothing to show.
+    pub fn failed(&self) -> bool {
+        self.error.is_some() && self.tabs.current().is_none()
     }
 
     /// List the files and their git status again, off the UI thread.
@@ -376,15 +435,19 @@ impl Files {
         match &self.place {
             Place::Here(Err(error)) => Task::ready((Err(error.clone()), HashMap::new())),
             Place::Here(Ok(folder)) => {
-                let dir = folder.path.clone();
+                let folder = folder.clone();
                 cx.background_executor().spawn(async move {
                     if !valid() {
                         return (Err("This Files view is no longer active.".into()), HashMap::new());
                     }
-                    let list = if all { list_all(&dir) } else { files::read(&dir) };
-                    let list = list.map(|list| (list.files, list.truncated));
-                    let mut status = git_status(&dir);
-                    status.extend(ignored(&dir).into_iter().map(|path| (path, IGNORED)));
+                    let dir = &folder.path;
+                    let list = if all {
+                        list_all(dir).map(|list| (list.files, list.truncated))
+                    } else {
+                        folder.files(files::read).await
+                    };
+                    let mut status = git_status(dir);
+                    status.extend(ignored(dir).into_iter().map(|path| (path, IGNORED)));
                     (list, status)
                 })
             }
@@ -779,7 +842,8 @@ impl Render for Files {
             .h_full()
             .bg(palette.background)
             .when(
-                self.tabs.has_documents() || self.tabs.has_preview() || self.ide_source(cx).is_some(),
+                (self.tabs.has_documents() || self.tabs.has_preview() || self.ide_source(cx).is_some())
+                    && self.pdf_focus.get() != super::file_view::PdfFocus::On,
                 |files| files.child(self.render_tabs(palette, cx)),
             )
             .child(
@@ -789,7 +853,8 @@ impl Render for Files {
                     .min_h(px(0.))
                     .overflow_hidden()
                     .child(content),
-            );
+            )
+            .children(self.render_vim(palette, cx));
         if !self.ide {
             return editor.w_full().into_any_element();
         }
@@ -1157,3 +1222,5 @@ mod tests {
 
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod vim_tests;

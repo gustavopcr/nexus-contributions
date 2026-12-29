@@ -30,11 +30,13 @@ use crate::owner::Refused;
 use crate::tray::Command;
 use crate::workspace::{RetainedPrimary, Workspace};
 
+pub(crate) mod acp_review;
 pub(crate) mod agent;
 pub(crate) mod retention;
 #[cfg(test)]
 pub(crate) mod retention_fixtures;
 mod runner_start;
+pub(crate) mod sign_out;
 use retention::{Identity, IdentityEvent, Primary};
 #[cfg(test)]
 pub(crate) use runner_start::test_start;
@@ -72,10 +74,15 @@ pub fn reach(event: &CodeEvent) -> Reach {
     match event {
         // Every window: only the one that shared the session with Keep updated holds it.
         CodeEvent::Changed
-        | CodeEvent::Sent(_)
+        | CodeEvent::LocalAcpAdmissionChanged
+        | CodeEvent::LocalAcpHistoryChanged
+        | CodeEvent::Sent { .. }
+        | CodeEvent::SendStep(_)
         | CodeEvent::Agents(_)
         | CodeEvent::Access { .. }
         | CodeEvent::Streamed
+        | CodeEvent::SessionLog(_)
+        | CodeEvent::SessionList
         | CodeEvent::TurnEnded(_) => Reach::Every,
         CodeEvent::ProjectAdded { .. } | CodeEvent::ProjectAddFailed { .. } => Reach::Origin,
         // An agent's notice: the window that shows its session, else the one focused last.
@@ -122,12 +129,11 @@ impl<W: Copy + PartialEq> Registry<W> {
     /// The window an agent's command goes to: of those that `show` its session, the one focused last; else the window
     /// focused last. None with no window open.
     pub fn target(&self, show: impl Fn(W) -> bool) -> Option<W> {
-        self.open
-            .iter()
-            .rev()
-            .copied()
-            .find(|window| show(*window))
-            .or_else(|| self.front())
+        self.latest_matching(show).or_else(|| self.front())
+    }
+
+    fn latest_matching(&self, eligible: impl Fn(W) -> bool) -> Option<W> {
+        self.open.iter().rev().copied().find(|window| eligible(*window))
     }
 
     /// The open windows, the one focused last at the end.
@@ -272,11 +278,16 @@ fn install_quit_handler(machines: Arc<crate::machines::Machines>, cx: &mut App) 
         let shell = cx.global_mut::<Shell>();
         shell.quitting = true;
         shell.primary.saved = None;
+        acp_review::withdraw(cx);
         crate::workspace::browser_detach::quit(cx);
         crate::workspace::files_detach::quit(cx);
         crate::workspace::commands_detach::quit(cx);
         for (_, workspace) in windows(cx) {
-            workspace.update(cx, |workspace, cx| workspace.discard_private_terminals(cx));
+            workspace.update(cx, |workspace, cx| {
+                // The cloud sessions still starting go on at the next launch.
+                crate::workspace::SavedStarts::flush(workspace);
+                workspace.discard_private_terminals(cx)
+            });
         }
         // Typing saved less than a second ago is not lost (`workspace/drafts.rs`).
         let drafts = crate::workspace::flush_composer_drafts(cx);
@@ -294,17 +305,14 @@ fn install_quit_handler(machines: Arc<crate::machines::Machines>, cx: &mut App) 
 /// A window's options: centred, its app_id named after the launcher entry.
 fn options(cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(1280.), px(820.)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
         window_min_size: Some(size(px(720.), px(480.))),
         // The Wayland app_id (and the X11 WM_CLASS), named after the launcher entry
         // (`packaging/linux/install.sh`): custom installs must use their own entry, or KWin shows another copy's icon.
         app_id: Some(crate::app_id::get()),
         // macOS: the traffic lights center on the 44 head, in the slot the sidebar's head leaves for them.
         titlebar: Some(TitlebarOptions {
-            traffic_light_position: Some(point(
-                px(crate::tokens::TRAFFIC_LIGHT_ORIGIN.0),
-                px(crate::tokens::TRAFFIC_LIGHT_ORIGIN.1),
-            )),
+            traffic_light_position: Some(crate::ui::window_head::traffic_lights(0., gpui::ui_zoom())),
             ..TitleBar::title_bar_options()
         }),
         ..TitleBar::window_options()
@@ -576,7 +584,7 @@ fn open_app_window(primary: bool, cx: &mut App) -> Option<(AnyWindowHandle, Enti
     let (arrive, arrivals) = unbounded();
     // Frost: a main window lets the desktop show through, blurred, at the chosen transparency (`frost.rs`).
     let options = crate::frost::main_window(options(cx));
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+    let opened = nexus_desktop_ui::open_window::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(gateway, events, arrivals, false, window, cx))
     });
     let (window, workspace) = match opened {
@@ -757,7 +765,7 @@ pub fn open_panel(options: WindowOptions, cx: &mut App) -> Option<(AnyWindowHand
         None => shell.gateway.window(),
     };
     let (arrive, arrivals) = unbounded();
-    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+    let opened = nexus_desktop_ui::open_window::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(gateway, events, arrivals, true, window, cx))
     });
     let (window, workspace) = match opened {
@@ -925,6 +933,7 @@ fn arrived(arrival: Arrival, cx: &mut App) {
 pub fn focused(cx: &mut App, id: WindowId) {
     if cx.has_global::<Shell>() {
         cx.global_mut::<Shell>().order.focused(id);
+        acp_review::window_focused(id, cx);
     }
 }
 
@@ -998,6 +1007,7 @@ fn closed(cx: &mut App, id: WindowId) {
         crate::workspace::commands_detach::source_closed(id, cx);
         // No strong Workspace reference is retained; only the move-only private resources survive.
         drop(open);
+        acp_review::window_closed(cx);
     }
     maybe_quit(cx);
 }
@@ -1017,10 +1027,10 @@ pub fn runner(
         return CodeRunner::start(gateway, scope, client, local_providers_opt_in)
             .map(|(runner, _)| Runner::Ready(Rc::new(runner)));
     }
-    if let Some(runner) = &cx.global::<Shell>().runner {
-        runner.set_gateway(gateway, client);
-        runner.set_scope(scope);
-        return Ok(Runner::Ready(runner.clone()));
+    if let Some(runner) = cx.global::<Shell>().runner.clone() {
+        // gateway_switched updates the shared runner when the Gateway changes.
+        acp_review::set_runner_scope(&runner, scope, cx);
+        return Ok(Runner::Ready(runner));
     }
     // The store's open can wait for the write lock of another process. So the open never runs on this thread.
     runner_start::begin(gateway, scope, client, local_providers_opt_in, cx);
@@ -1144,6 +1154,8 @@ fn identity_reader(gateway: Arc<dyn Backend>, mut events: UnboundedReceiver<Even
         while let Some(event) = events.next().await {
             match retention::identity_event(event) {
                 IdentityEvent::SignedIn => {
+                    // Gateway replaces the credential before it sends SignedIn.
+                    cx.update(acp_review::revoke_stale);
                     access.accept_sign_in();
                     let Some(account) = access.account() else { continue };
                     signed_in = true;
@@ -1171,9 +1183,11 @@ fn identity_reader(gateway: Arc<dyn Backend>, mut events: UnboundedReceiver<Even
                     account.load_account();
                 }
                 IdentityEvent::SignedOut => {
+                    cx.update(acp_review::revoke_stale);
                     let was_signed_in = std::mem::take(&mut signed_in);
                     if gateway.marker().is_none() {
                         crate::workspace::gateway_access::clear_workspace_services();
+                        cx.update(crate::services::project_memory::linked::sign_out);
                         let machines = crate::machines::get();
                         if local_providers_opt_in.enabled() {
                             machines.sync(&Default::default());
@@ -1200,6 +1214,7 @@ fn identity_reader(gateway: Arc<dyn Backend>, mut events: UnboundedReceiver<Even
                 }
                 IdentityEvent::Account(account) => {
                     let identity = Identity::current(gateway.as_ref(), &account);
+                    cx.update(|cx| acp_review::identity_changed(identity.as_ref(), cx));
                     cx.update(prune_parked_browsers);
                     cx.update(|cx| crate::workspace::browser_detach::identity_changed(identity.as_ref(), cx));
                     cx.update(|cx| crate::workspace::files_detach::identity_changed(identity.as_ref(), cx));
@@ -1230,7 +1245,18 @@ fn identity_reader(gateway: Arc<dyn Backend>, mut events: UnboundedReceiver<Even
 
 /// Settings' Gateway switch in window `from`, now on `gateway`: new windows take sides of it, and every other open
 /// window moves to it and signs in there again.
-pub fn gateway_switched(cx: &mut App, from: WindowId, gateway: Arc<dyn Backend>, restore: bool) {
+pub fn gateway_switched(
+    cx: &mut App,
+    from: WindowId,
+    gateway: Arc<dyn Backend>,
+    restore: bool,
+    window_runner: Option<&CodeRunner>,
+) {
+    acp_review::withdraw(cx);
+    let runner = cx.try_global::<Shell>().and_then(|shell| shell.runner.clone());
+    if let Some(runner) = runner.as_deref().or(window_runner) {
+        runner.set_gateway(gateway.url(), gateway.session_client());
+    }
     crate::workspace::browser_detach::identity_changed(None, cx);
     crate::workspace::files_detach::identity_changed(None, cx);
     crate::workspace::commands_detach::identity_changed(None, cx);
@@ -1284,6 +1310,17 @@ mod tests {
         // A window not open does not take the front.
         registry.focused(9);
         assert_eq!(registry.front(), Some(1));
+    }
+
+    #[test]
+    fn latest_matching_selects_only_eligible_windows() {
+        let mut registry = Registry::default();
+        for window in [1, 2, 3] {
+            registry.opened(window);
+        }
+        assert_eq!(registry.latest_matching(|window| window == 1), Some(1));
+        assert_eq!(registry.latest_matching(|window| window != 3), Some(2));
+        assert_eq!(registry.latest_matching(|_| false), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use nexus_client::sessions::{Session, rows as session_rows};
 use nexus_workbench::event::SessionAgent;
 use nexus_workbench::linked::cloud::CloudChild;
 
-use super::{GatewayTree, READ_EVERY, adopt, nest};
+use super::{GatewayTree, READ_EVERY, READ_QUIET, adopt, nest};
 use crate::code::{CodeProject, CodeSession};
 use crate::machines::CloudView;
 
@@ -62,7 +62,7 @@ pub fn session(id: &str, project: &str, parent: Option<&str>) -> CodeSession {
     )
 }
 
-fn project(id: &str, machine: Option<&str>, mut sessions: Vec<CodeSession>) -> CodeProject {
+pub fn project(id: &str, machine: Option<&str>, mut sessions: Vec<CodeSession>) -> CodeProject {
     for session in &mut sessions {
         session.machine = machine.map(str::to_string);
     }
@@ -263,14 +263,14 @@ fn another_scope_drops_the_rows_it_read_and_reads_again_at_once() {
     let mut tree = GatewayTree::default();
     let now = std::time::Instant::now();
     tree.for_scope("gw|o1");
-    assert!(tree.due(now));
+    assert!(tree.due(now, None));
     tree.answered(Some(gateway_rows(&[(1, Some("t_a"), None, None)])));
     tree.for_scope("gw|o1");
     assert_eq!(tree.rows.len(), 1, "the same scope keeps the rows it has");
-    assert!(!tree.due(now), "and its read window");
+    assert!(!tree.due(now, None), "and its read window");
     tree.for_scope("gw|o2");
     assert!(tree.rows.is_empty(), "another organization's rows go");
-    assert!(tree.due(now), "and a read is due at once");
+    assert!(tree.due(now, None), "and a read is due at once");
 }
 
 /// `GET /v1/sessions` lists the newest first, so a grandchild comes before its parent: it must still follow it.
@@ -341,9 +341,9 @@ fn a_link_the_workbench_wrote_keeps_the_parent_a_listed_thread_names() {
 fn the_gateway_tree_reads_at_most_once_per_interval_and_keeps_rows_on_a_failed_read() {
     let mut tree = GatewayTree::default();
     let start = std::time::Instant::now();
-    assert!(tree.due(start));
-    assert!(!tree.due(start + READ_EVERY / 2));
-    assert!(tree.due(start + READ_EVERY));
+    assert!(tree.due(start, None));
+    assert!(!tree.due(start + READ_EVERY / 2, None));
+    assert!(tree.due(start + READ_EVERY, None));
     let rows = gateway_rows(&[(1, Some("t_a"), None, None), (2, Some("t_b"), Some(1), None)]);
     tree.answered(Some(rows.clone()));
     tree.answered(None);
@@ -406,4 +406,61 @@ fn a_child_on_another_computer_gets_no_row_here() {
     let gateway = gateway_rows(&[(2, Some("t_b"), Some(1), None), (1, Some("t_a"), None, None)]);
     nest(&mut projects, &gateway);
     assert_eq!(projects[0].sessions.len(), 1);
+}
+
+#[test]
+fn a_session_ended_here_is_in_no_later_list() {
+    let mut tree = GatewayTree::default();
+    tree.ended(["t_1".to_string(), id(1)]);
+    // This answer was on its way when the session ended.
+    tree.answered(Some(gateway_rows(&[
+        (1, Some("t_1"), None, Some("cm_1")),
+        (2, Some("t_2"), Some(1), Some("cm_2")),
+    ])));
+    assert_eq!(
+        tree.rows().iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+        [id(2)]
+    );
+
+    let mut projects = vec![
+        project("cloud", Some("cm_1"), vec![session("t_1", "cloud", None)]),
+        project(
+            "here",
+            None,
+            vec![session("t_1", "here", None), session("t_9", "here", None)],
+        ),
+    ];
+    tree.nest(&mut projects);
+    assert_eq!(
+        projects.len(),
+        1,
+        "the machine's own project goes with its last session"
+    );
+    assert_eq!(
+        projects[0]
+            .sessions
+            .iter()
+            .map(|one| one.id.as_str())
+            .collect::<Vec<_>>(),
+        ["t_9"]
+    );
+}
+
+#[test]
+fn a_server_that_tells_of_changes_is_read_when_one_comes() {
+    let mut tree = GatewayTree::default();
+    let start = std::time::Instant::now();
+    assert!(tree.due(start, Some(1)));
+    tree.answered(Some(Vec::new()));
+    assert!(!tree.due(start + READ_EVERY, Some(1)), "nothing changed");
+    assert!(tree.due(start + READ_EVERY, Some(2)), "a session came");
+    // No answer: asked again as before.
+    tree.answered(None);
+    assert!(tree.due(start + READ_EVERY * 2, Some(2)));
+    tree.answered(Some(Vec::new()));
+    assert!(!tree.due(start + READ_EVERY * 3, Some(2)));
+    assert!(tree.due(start + READ_EVERY * 2 + READ_QUIET, Some(2)));
+    // The connection is down: nobody tells.
+    tree.answered(Some(Vec::new()));
+    assert!(tree.due(start + READ_EVERY * 3 + READ_QUIET, None));
 }

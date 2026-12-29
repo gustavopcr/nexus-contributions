@@ -17,6 +17,7 @@ pub(crate) mod activity;
 pub mod address;
 pub mod agent;
 pub use nexus_desktop_services::auto_preview;
+mod cookie_form;
 pub mod cookies;
 mod full;
 mod machine_view;
@@ -31,12 +32,13 @@ pub use retention::RetainedBrowser;
 pub mod width;
 
 use crate::ui::glass::FloatingGround;
-use std::collections::{HashMap, HashSet};
+use crate::ui::tooltip::{self, Tip as _};
+use nexus_task::SpawnBoxed;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -44,7 +46,7 @@ use gpui_kit::*;
 use crate::ui::actions::{GoBack, GoForward};
 
 use self::address::Entered;
-use self::cookies::{CookieForm, FormEvent};
+use self::cookie_form::{CookieForm, FormEvent};
 use self::tabs::{Asked, Tab, Tabs};
 use self::width::Width;
 use crate::palette::Palette;
@@ -64,13 +66,28 @@ const IMPORT_WAIT: Duration = Duration::from_secs(10);
 /// larger one is dropped unanswered.
 const IMPORT_IDS: u64 = 1 << 30;
 
-/// Cookies being written into the engine's store, through tab `tab`'s page.
+/// Cookies being written into the engine's store, through tab `tab`'s page: each message's site, how many of each
+/// site's wait, and how many each set.
 struct Import {
     tab: String,
+    /// The form that asked. A form closed meanwhile is gone, and a new one never gets this import's outcome.
+    form: WeakEntity<CookieForm>,
     read: cookies::Read,
-    pending: HashSet<u64>,
-    set: usize,
+    pending: HashMap<u64, usize>,
+    left: Vec<usize>,
+    set: Vec<usize>,
     _wait: Task<()>,
+}
+
+impl Import {
+    /// Each site's outcome so far: a site still waiting on the engine shows as waiting.
+    fn outcomes(&self) -> Vec<cookies::Outcome> {
+        cookies::outcomes(&self.read, &self.set)
+            .into_iter()
+            .zip(&self.left)
+            .map(|(outcome, left)| if *left > 0 { cookies::Outcome::Waiting } else { outcome })
+            .collect()
+    }
 }
 
 /// What the browser asks of the screen around it.
@@ -88,8 +105,6 @@ pub enum BrowserEvent {
     Activity(String),
     /// A permission request changed; the conversation can show it without selecting Browser.
     Permission,
-    /// An approved purchase reached its confirmation page: its receipt, for the session's log (`agent::checkout`).
-    Receipt(nexus_workbench::event::Receipt),
 }
 
 impl EventEmitter<BrowserEvent> for Browser {}
@@ -144,11 +159,6 @@ pub struct Browser {
     agent_paused: bool,
     /// A field no agent types, handed to the person to fill (`agent::hand_over`), until they give the browser back.
     hand_over: Option<agent::hand_over::HandOver>,
-    /// A purchase waiting for the person's answer (`agent::checkout`), how many were asked, and the watch for the
-    /// last approved one's confirmation page.
-    purchase: Option<agent::PurchaseAsk>,
-    purchases: u64,
-    receipt_watch: Option<Task<()>>,
     /// The tab the agent last acted on while it was on screen, and when, for the aura's linger (`aura_lit`), and the
     /// draw that ends it. Cleared when the person takes control back (`end_aura`).
     agent_seen: Option<(String, Instant)>,
@@ -269,9 +279,6 @@ impl Browser {
             agent_control: false,
             agent_paused: false,
             hand_over: None,
-            purchase: None,
-            purchases: 0,
-            receipt_watch: None,
             agent_seen: None,
             _aura_wake: None,
             pending_activity_runs: std::collections::BTreeMap::new(),
@@ -471,9 +478,6 @@ impl Browser {
                 )
                 .child(
                     action("browser-request-always", "Always in this session")
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Every tab of this session's browser, until you take over").build(window, cx)
-                        })
                         .on_click(cx.listener(|this, _, _, cx| this.answer_request(agent::Answer::Always, cx))),
                 )
                 .child(
@@ -481,10 +485,7 @@ impl Browser {
                         .on_click(cx.listener(|this, _, _, cx| this.answer_request(agent::Answer::Decline, cx))),
                 )
         });
-        let request = self
-            .render_purchase(palette, cx)
-            .or(request)
-            .or_else(|| self.render_hand_over(palette, cx));
+        let request = request.or_else(|| self.render_hand_over(palette, cx));
         let errors = self.logs.iter().filter(|(level, _)| level == "error").count();
         let warnings = self.logs.iter().filter(|(level, _)| level == "warn").count();
         let open = self.console_open;
@@ -560,41 +561,6 @@ impl Browser {
         (request, console)
     }
 
-    /// A purchase waiting for the person: who pays what, where, with Approve and Decline. It never offers "always":
-    /// the next purchase asks again.
-    fn render_purchase(&self, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let ask = self.purchase_request()?;
-        Some(
-            h_flex()
-                .flex_none()
-                .px(px(10.))
-                .py(px(6.))
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(palette.border)
-                .text_size(px(12.))
-                .child(Icon::new(Lucide::CreditCard).size(px(14.)).text_color(palette.icon))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_color(palette.foreground)
-                        .child(ask.purchase.prompt(&self.agent_name)),
-                )
-                .child(
-                    action_button("browser-purchase-approve", "Approve", palette)
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Allow this purchase only. The next one asks again.").build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.answer_purchase(true, cx))),
-                )
-                .child(
-                    action_button("browser-purchase-decline", "Decline", palette)
-                        .on_click(cx.listener(|this, _, _, cx| this.answer_purchase(false, cx))),
-                ),
-        )
-    }
-
     /// A field no agent types, handed to the person: what to fill and how, with Give back and Dismiss. The agent's
     /// own request to have the browser back shows instead while it waits.
     fn render_hand_over(&self, palette: Palette, cx: &mut Context<Self>) -> Option<Div> {
@@ -618,7 +584,6 @@ impl Browser {
                 )
                 .child(
                     action_button("browser-give-back", "Give back", palette)
-                        .tooltip(|window, cx| Tooltip::new("Let the agent use this browser again").build(window, cx))
                         .on_click(cx.listener(|this, _, _, cx| this.give_back(cx))),
                 )
                 .child(
@@ -657,7 +622,7 @@ impl Browser {
                 .cursor_pointer()
                 .hover(|style| style.bg(palette.hover))
                 .active(|style| style.opacity(0.8))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .tip_icon(tip)
                 .when(allowed, |button| button.bg(aura_color().opacity(0.16)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if allowed {
@@ -772,15 +737,11 @@ impl Browser {
             )
             .child(
                 action("browser-take-over")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Use the page yourself; the agent keeps working on the rest").build(window, cx)
-                    })
                     .on_click(cx.listener(|this, _, _, cx| this.take_over_agent(cx)))
                     .child("Take over"),
             )
             .child(
                 action("browser-stop")
-                    .tooltip(|window, cx| Tooltip::new("Stop the agent").build(window, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.take_over_agent(cx);
                         cx.emit(BrowserEvent::StopAgent);
@@ -937,7 +898,7 @@ impl Browser {
         let Some(server) = &self.server else {
             return;
         };
-        let job = crate::code_run::runtime().spawn((server.opener)(port));
+        let job = crate::code_run::runtime().spawn_boxed((server.opener)(port));
         self.forwarding = Some(cx.spawn_in(window, async move |this, cx| {
             let opened = job.await.unwrap_or_else(|error| Err(error.to_string()));
             let updated = this.update_in(cx, |this, window, cx| {
@@ -1173,8 +1134,8 @@ impl Browser {
         let jobs: Vec<_> = addresses
             .into_iter()
             .map(|address| match &opener {
-                Some(opener) => runtime.spawn(server_preview::probe(opener.clone(), address)),
-                None => runtime.spawn(async move { (nexus_browser::preview::probe(address).await, None) }),
+                Some(opener) => runtime.spawn_boxed(server_preview::probe(opener.clone(), address)),
+                None => runtime.spawn_boxed(async move { (nexus_browser::preview::probe(address).await, None) }),
             })
             .collect();
         cx.spawn(async move |this, cx| {
@@ -1343,30 +1304,40 @@ impl Browser {
             form.update(cx, |form, cx| form.finish(cookies::NO_PAGE.into(), cx));
             return;
         };
+        let sites = read.sites.len();
         if read.cookies.is_empty() {
-            form.update(cx, |form, cx| form.finish(cookies::summary(&read, 0), cx));
+            let outcomes = cookies::outcomes(&read, &[]);
+            form.update(cx, |form, cx| form.done(outcomes, cx));
             return;
         }
-        let mut pending = HashSet::new();
-        for cookie in &read.cookies {
+        let mut pending = HashMap::new();
+        let mut left = vec![0; sites];
+        for (site, cookie) in &read.cookies {
             self.next_import += 1;
-            pending.insert(self.next_import);
+            pending.insert(self.next_import, *site);
+            left[*site] += 1;
             page.read(cx).send_cdp(cookies::set_cookie(self.next_import, cookie));
         }
         let wait = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(IMPORT_WAIT).await;
             let _ = this.update(cx, |this, cx| this.finish_import(cx));
         });
-        self.import = Some(Import {
+        let import = Import {
             tab,
+            form: form.downgrade(),
             read,
             pending,
-            set: 0,
+            left,
+            set: vec![0; sites],
             _wait: wait,
-        });
+        };
+        // A site with nothing to write is done at once.
+        let outcomes = import.outcomes();
+        form.update(cx, |form, cx| form.progress(outcomes, cx));
+        self.import = Some(import);
     }
 
-    /// The engine's answer to one of the import's cookies.
+    /// The engine's answer to one of the import's cookies: its site is done when its last cookie answers.
     fn import_answer(&mut self, tab: &str, message: &str, cx: &mut Context<Self>) {
         let Some(import) = self.import.as_mut().filter(|import| import.tab == tab) else {
             return;
@@ -1374,24 +1345,30 @@ impl Browser {
         let Some((id, set)) = cookies::set_answer(message) else {
             return;
         };
-        if import.pending.remove(&id) && set {
-            import.set += 1;
+        let Some(site) = import.pending.remove(&id) else {
+            return;
+        };
+        if set {
+            import.set[site] += 1;
         }
+        import.left[site] -= 1;
         if import.pending.is_empty() {
             self.finish_import(cx);
+        } else if import.left[site] == 0 {
+            let outcomes = import.outcomes();
+            let _ = import.form.update(cx, |form, cx| form.progress(outcomes, cx));
         }
     }
 
-    /// Every cookie answered, or the wait ran out: the form says how many were set, and the page reloads to use them.
+    /// Every cookie answered, or the wait ran out: the form shows each site's outcome, and the page reloads to use
+    /// them.
     fn finish_import(&mut self, cx: &mut Context<Self>) {
         let Some(import) = self.import.take() else {
             return;
         };
-        if let Some((form, _)) = &self.cookie_form {
-            let said = cookies::summary(&import.read, import.set);
-            form.update(cx, |form, cx| form.finish(said, cx));
-        }
-        if import.set > 0 {
+        let outcomes = cookies::outcomes(&import.read, &import.set);
+        let _ = import.form.update(cx, |form, cx| form.done(outcomes, cx));
+        if import.set.iter().any(|set| *set > 0) {
             self.go(0, cx);
         }
         cx.notify();
@@ -1445,7 +1422,7 @@ impl Browser {
                         .when(!chosen, |chip| {
                             chip.text_color(palette.muted).hover(|style| style.bg(palette.hover))
                         })
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .tip_status(tip)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.chose(cx);
                             this.open_found(&address, window, cx);
@@ -1493,13 +1470,6 @@ impl Browser {
             .children(self.tabs.tabs.iter().enumerate().map(|(index, tab)| {
                 let selected = index == self.tabs.current;
                 let label = tab.label();
-                let tip = tab.title.clone().filter(|_| !tab.url.is_empty()).unwrap_or_else(|| {
-                    if tab.url.is_empty() {
-                        "New tab".into()
-                    } else {
-                        tab.url.clone()
-                    }
-                });
                 h_flex()
                     .id(("browser-tab", index))
                     .flex_none()
@@ -1515,10 +1485,15 @@ impl Browser {
                     .when(!selected, |tab| {
                         tab.text_color(palette.muted).hover(|style| style.bg(palette.hover))
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.select(index, window, cx)))
                     .child(Icon::new(Lucide::Globe).size(px(14.)).text_color(palette.icon))
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(label.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(tooltip::truncated(("browser-tab-label", index), label.clone())),
+                    )
                     .child(
                         div()
                             .id(("browser-tab-close", index))
@@ -1529,9 +1504,7 @@ impl Browser {
                             .justify_center()
                             .rounded(px(4.))
                             .hover(|style| style.bg(palette.hover))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!("Close {}", address::tab_label(&label))).build(window, cx)
-                            })
+                            .aria_label(format!("Close {}", address::tab_label(&label)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);
@@ -1585,7 +1558,7 @@ fn frame(id: &'static str, name: &'static str, enabled: bool, palette: Palette) 
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .tooltip(move |window, cx| Tooltip::new(name).build(window, cx));
+        .tip_icon(name);
     if enabled {
         button
             .cursor_pointer()
@@ -1713,15 +1686,12 @@ impl Render for Browser {
                     ))
                     // A server session's addresses are the server's: the bar names it.
                     .children(self.server.as_ref().map(|server| {
-                        let tip = server.tooltip();
                         div()
-                            .id("browser-server-name")
                             .flex_none()
                             .max_w(px(120.))
                             .truncate()
                             .text_color(palette.muted)
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                            .child(server.name.clone())
+                            .child(tooltip::truncated("browser-server-name", server.name.clone()))
                     }))
                     .child(
                         div()

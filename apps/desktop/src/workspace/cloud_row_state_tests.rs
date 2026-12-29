@@ -23,6 +23,8 @@ fn at_step(mut machine: CloudView, step: CloudStep, error: Option<&str>) -> Clou
         detail: None,
         error: error.map(str::to_string),
         code: None,
+        wake: false,
+        retry: None,
     });
     machine
 }
@@ -124,6 +126,43 @@ fn a_failure_shows_over_a_message_on_its_way() {
     }
 }
 
+/// The app could not reach a running machine and waits for Gateway to start the session there (#2170): the row works,
+/// though the machine's last step failed here. A machine that failed still fails the row.
+#[test]
+fn a_start_gateway_may_run_on_a_running_machine_is_no_failed_row() {
+    let ready = at_step(
+        machine(CloudState::Ready, unreachable()),
+        CloudStep::Install,
+        Some("download failed"),
+    );
+    let state = row_state(Some(&ready), &Delivery::Reconnecting, Status::Idle, 0);
+    assert_eq!(state.mark, Status::Running, "{:?}", state.label);
+    let failed = at_step(
+        machine(CloudState::Failed, Link::Closed),
+        CloudStep::Install,
+        Some("download failed"),
+    );
+    let state = row_state(Some(&failed), &Delivery::Reconnecting, Status::Idle, 0);
+    assert_eq!(state.mark, Status::Failed);
+}
+
+/// A deleted machine never connects: a message or a start on its way to it has failed, not "Connecting".
+#[test]
+fn a_message_to_a_deleted_machine_shows_as_failed_not_connecting() {
+    let gone = machine(CloudState::Gone, Link::Closed);
+    for delivery in [Delivery::Sending, Delivery::Starting] {
+        let state = row_state(Some(&gone), &delivery, Status::Idle, 0);
+        assert_eq!(
+            (state.mark, state.label.as_deref()),
+            (Status::Failed, Some("Failed")),
+            "{delivery:?}"
+        );
+    }
+    // With nothing on its way, the row keeps its quiet "Deleted".
+    let state = row_state(Some(&gone), &Delivery::None, Status::Idle, 0);
+    assert_eq!((state.mark, state.label.as_deref()), (Status::Idle, Some("Deleted")));
+}
+
 #[test]
 fn with_nothing_sent_the_row_says_what_the_machine_is() {
     let of = |machine: CloudView| {
@@ -199,10 +238,22 @@ fn a_grey_row_never_stands_beside_a_known_row_or_for_it() {
     let mixed = [unnamed(connecting()), named(connecting())];
     let shown = waiting(&mixed, false);
     assert_eq!((shown.rows, shown.skeleton), (vec![0, 1], false));
-    // With no name and no answer, one line with Retry.
-    let lost = [unnamed(unreachable()), unnamed(Link::Closed)];
+    // With no name and a link that gave up, one line with Retry.
+    let gave_up = Link::Unreachable {
+        error: "refused".into(),
+        retry_in_secs: 0,
+    };
+    let lost = [unnamed(gave_up), unnamed(Link::Closed)];
     let shown = waiting(&lost, true);
     assert_eq!((shown.failed, shown.rows.len()), (vec![0, 1], 0));
+    // A link that tries again on its own, or a machine still coming up, is loading: no "Couldn't load".
+    let loading = [
+        unnamed(unreachable()),
+        machine(CloudState::Starting, Link::Closed),
+        machine(CloudState::Queued, Link::Closed),
+    ];
+    let shown = waiting(&loading, false);
+    assert_eq!((shown.failed.len(), shown.skeleton), (0, true));
 }
 
 #[test]
@@ -219,4 +270,27 @@ fn an_unread_session_takes_the_place_it_keeps_once_read() {
     );
     let ids: Vec<&str> = placed.iter().map(|session| session.id.as_str()).collect();
     assert_eq!(ids, ["new", "a", "here", "b", "c", "lost"]);
+
+    // Pinned: with the pinned ones, before the others.
+    let pinned = |session: &CodeSession| CodeSession {
+        pinned: true,
+        ..session.clone()
+    };
+    let (a, c) = (pinned(&a), pinned(&c));
+    let placed = place_unread(vec![&a, &here], [(&c, Spot::Ranked(2)), (&b, Spot::Ranked(1))], rank);
+    let ids: Vec<&str> = placed.iter().map(|session| session.id.as_str()).collect();
+    assert_eq!(ids, ["a", "c", "here", "b"]);
+}
+
+/// Two messages in flight put a pinned and an unpinned session on top. The next pinned one goes below them.
+#[test]
+fn a_pinned_session_goes_below_an_unpinned_one_on_top() {
+    let session = |id: &str, pinned: bool| CodeSession {
+        pinned,
+        ..tests::session(id, "p", None)
+    };
+    let (a, b, c) = (session("a", true), session("b", false), session("c", true));
+    let placed = place_unread(vec![], [(&a, Spot::Top), (&b, Spot::Top), (&c, Spot::End)], |_| None);
+    let ids: Vec<&str> = placed.iter().map(|session| session.id.as_str()).collect();
+    assert_eq!(ids, ["a", "b", "c"]);
 }

@@ -40,13 +40,56 @@ pub(crate) fn cents(value: f64) -> String {
     if rounded < 0. { format!("−{text}") } else { text }
 }
 
-/// Money with a sign: "+$3.12", "−$1.00".
-pub(crate) fn cents_signed(value: f64) -> String {
-    let rounded = (value * 100.).round() / 100.;
-    if rounded > 0. {
-        format!("+{}", cents(rounded))
+/// Show observed sub-cent spend at the same precision as the calls that make up the total.
+pub(crate) fn spend_text(value: f64) -> String {
+    if value != 0. && value.abs() < 0.01 {
+        let sign = if value < 0. { "−" } else { "" };
+        let amount = usd_decimal(&format!("{:.6}", value.abs()));
+        format!("{sign}{amount}")
     } else {
-        cents(rounded)
+        cents(value)
+    }
+}
+
+/// An estimate can be smaller than a microdollar. Do not imply an exact charge.
+pub(crate) fn projected_text(value: f64) -> String {
+    if value > 0. && value < 0.01 {
+        "<$0.01".into()
+    } else {
+        cents(value)
+    }
+}
+
+/// Overview shows whole-dollar limits without cents, but a small positive limit is not a zero cap.
+pub(crate) fn overview_limit(value: f64) -> String {
+    if value > 0. && value < 0.01 {
+        spend_text(value)
+    } else {
+        budget_text(value)
+    }
+}
+
+/// Axis labels need distinct values, even when several ticks are below a cent.
+pub(super) fn axis_text(tick: f64, top: f64) -> String {
+    if top >= 3. {
+        return budget_text(tick);
+    }
+    // A step is 1, 2, 2.5 or 5 times a power of ten. Keep one extra digit for 2.5.
+    let precision = (1. - (top / 3.).log10().floor()).max(2.) as usize;
+    if precision > 9 && tick > 0. {
+        // Keep the scale readable beside the bars even for very small daily averages.
+        return format!("${tick:.2e}");
+    }
+    usd_decimal(&format!("{tick:.precision$}"))
+}
+
+/// Spend change with a sign: "+$3.12", "−$1.00".
+pub(crate) fn cents_signed(value: f64) -> String {
+    let value = super::model::report_difference(value);
+    if value > 0. {
+        format!("+{}", spend_text(value))
+    } else {
+        spend_text(value)
     }
 }
 
@@ -116,6 +159,51 @@ pub(crate) fn month_name(day: &str) -> &'static str {
         .filter(|m| (1..=12).contains(m))
         .map(|m| MONTHS[m - 1])
         .unwrap_or("This month")
+}
+
+/// The budget's period, from `budgetPeriod` on `GET /v1/spend`. An absent or unknown value is a month, as on the web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BudgetPeriod {
+    Day,
+    Week,
+    Month,
+}
+
+impl BudgetPeriod {
+    pub(super) fn of(budget_period: Option<&str>) -> BudgetPeriod {
+        match budget_period {
+            Some("day") => BudgetPeriod::Day,
+            Some("week") => BudgetPeriod::Week,
+            _ => BudgetPeriod::Month,
+        }
+    }
+
+    /// Overview's label over the period's spend.
+    pub(super) fn spent_label(self) -> &'static str {
+        match self {
+            BudgetPeriod::Day => "Spent today",
+            BudgetPeriod::Week => "Spent this week",
+            BudgetPeriod::Month => "Spent this month",
+        }
+    }
+
+    /// Limits' unit under the budget's amount.
+    pub(super) fn per(self) -> &'static str {
+        match self {
+            BudgetPeriod::Day => "a day",
+            BudgetPeriod::Week => "a week",
+            BudgetPeriod::Month => "a month",
+        }
+    }
+
+    /// Limits' line on what the organization's budget does.
+    pub(super) fn stop_line(self) -> &'static str {
+        match self {
+            BudgetPeriod::Day => "Every call stops when the day's spend reaches it.",
+            BudgetPeriod::Week => "Every call stops when the week's spend reaches it.",
+            BudgetPeriod::Month => "Every call stops when the month's spend reaches it.",
+        }
+    }
 }
 
 /// "Tue, Nov 4".

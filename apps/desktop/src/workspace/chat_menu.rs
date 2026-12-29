@@ -18,6 +18,7 @@ use super::{View, Workspace, glyph};
 use crate::gateway::Verb;
 use crate::pages::fetch;
 use crate::palette::Palette;
+use crate::ui::tooltip::Tip as _;
 
 /// Which page of the menu shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,13 +116,7 @@ impl Workspace {
         // Share shows on a saved chat with messages; while an answer streams it stays in place, dimmed, so nothing
         // jumps when the answer ends.
         let streaming = self.chat_turns.asking.is_some();
-        h_flex()
-            .flex_1()
-            .min_w(px(0.))
-            .pl(px(16.))
-            .pr(px(4.))
-            .gap(px(4.))
-            .text_size(px(13.))
+        crate::ui::window_head::chat_title()
             .child(title)
             .child(div().flex_1())
             .when(saved && !self.open_chat.entries(cx).is_empty(), |row| {
@@ -139,18 +134,12 @@ impl Workspace {
                         .text_color(palette.foreground)
                         .child("Share")
                         .when(streaming, |button| {
-                            button.opacity(0.4).tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Share when this answer finishes")
-                                    .build(window, cx)
-                            })
+                            button.opacity(0.4).tip_disabled("Share when this answer finishes")
                         })
                         .when(!streaming, |button| {
                             button
                                 .cursor_pointer()
                                 .hover(|style| style.bg(palette.selected))
-                                .tooltip(|window, cx| {
-                                    crate::shortcut_label::tooltip("Share", SHARE_KEYS).build(window, cx)
-                                })
                                 .on_click(cx.listener(|this, _, window, cx| this.open_chat_share(window, cx)))
                         }),
                 )
@@ -199,7 +188,7 @@ impl Workspace {
                         .pt(px(6.))
                         .pb(px(2.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child("Delete this chat and its messages?"),
+                        .child("Delete this session and its messages?"),
                 )
                 .child(
                     div()
@@ -259,7 +248,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.export_chat(true, cx))),
                     )
                     .child(
-                        item("chat-find", Lucide::Search, "Find in this chat", false)
+                        item("chat-find", Lucide::Search, "Find in this session", false)
                             .children(
                                 crate::key_bindings::keystroke("find-in-session").map(|keys| key_text(&keys, palette)),
                             )
@@ -331,7 +320,7 @@ impl Workspace {
                 Ok(markdown) => markdown,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(format!("Couldn't export the chat: {error}").into());
+                        this.notice = Some(format!("Couldn't export the session: {error}").into());
                         cx.notify();
                     });
                     return;

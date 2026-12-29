@@ -20,6 +20,7 @@ fn session(id: &str, updated_at: i64, waiting: bool) -> CodeSession {
         session.limited = Some(nexus_workbench::event::LimitStop {
             resets_at: None,
             scheduled: false,
+            credits: false,
         });
     }
     session
@@ -42,6 +43,9 @@ fn fixture(cx: &mut TestAppContext, fold: bool) -> (Entity<Workspace>, &mut Visu
             cx,
         );
         workspace._code_poll = Task::ready(());
+        // A read in flight, which never lands: opening a session reads the store again, and this fixture's store is
+        // empty. Its rows would replace the 80 here, and GPUI 0.3 clamps the list's scroll to the shorter list.
+        workspace.code_list.started(Task::ready(()));
         workspace
     });
     workspace.update_in(cx, |workspace, _, cx| {

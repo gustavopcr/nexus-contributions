@@ -110,12 +110,22 @@ async fn staged_watch(s: &Setup) -> (ThreadSummary, ThreadSummary, String) {
     assert_eq!(staged["status"], "awaitingUser", "{staged}");
     let id = staged["id"].as_str().unwrap_or_default().to_string();
     end_relay(s, &child.id).await;
+    // The watch label appears once the child's last checkpoint is ready.
+    s.workbench
+        .changes(&child.id, Some(last_end(s, &child.id)))
+        .await
+        .expect("the child's turn checkpoint");
     (lead, child, id)
 }
 
 /// The child's turn is over and no result went to the lead: it is at work in the background.
 async fn assert_held(s: &Setup, lead: &str, child: &str) {
     assert!(!has_result(&s.workbench, lead, child), "no result is owed yet");
+    // The watch label appears once the child's last checkpoint is ready.
+    s.workbench
+        .changes(child, Some(last_end(s, child)))
+        .await
+        .expect("the child's turn checkpoint");
     let answer = wait_on(s, lead, child, Duration::from_secs(1)).await;
     assert!(answer.timed_out && answer.results.is_empty(), "{answer:?}");
     assert!(
@@ -304,6 +314,30 @@ fn last_end(s: &Setup, id: &str) -> i64 {
         .unwrap_or_else(|| panic!("{id} ended no turn"))
 }
 
+#[tokio::test]
+async fn a_handoff_awaiting_the_person_does_not_hold_the_childs_result() {
+    let s = linked_setup("wake-handoff");
+    let (lead, child) = lead_and_child(&s).await;
+    let staged = s
+        .workbench
+        .terminal(
+            &child.id,
+            "request_user",
+            json!({"command": "exit 0", "request_id": "handoff", "reason": "Run the check"}),
+            false,
+        )
+        .await
+        .expect("stage the handoff");
+    assert_eq!(staged["status"], "awaitingUser", "{staged}");
+    end_relay(&s, &child.id).await;
+
+    let answer = wait_on(&s, &lead.id, &child.id, Duration::from_secs(5)).await;
+    assert_eq!(answer.results.len(), 1, "{answer:?}");
+
+    s.workbench.shutdown().await;
+    let _ = std::fs::remove_dir_all(&s.root);
+}
+
 /// A command that waits for the person's approval holds the child, by name, until the person answers: a decline
 /// sends no notice, so the result goes at once.
 #[tokio::test]
@@ -443,8 +477,8 @@ async fn a_kept_running_watched_command_does_not_hold_the_child() {
     let _ = std::fs::remove_dir_all(&s.root);
 }
 
-/// A subsession never gets the person's message, so its parent's message gives it its wake-ups again. Without it, a
-/// child woken ten times sleeps through every later exit. Over the limit, `terminal_run` says the watch is refused,
+/// With a limit of 10: a subsession never gets the person's message, so its parent's message gives it its wake-ups
+/// again. Without it, a child woken ten times sleeps through every later exit. Over the limit, `terminal_run` says the watch is refused,
 /// and the parent is not told the child waits for a notice.
 #[tokio::test]
 async fn a_parent_message_gives_a_child_its_wake_ups_again() {
@@ -458,6 +492,7 @@ async fn a_parent_message_gives_a_child_its_wake_ups_again() {
         |config| Config {
             terminal: true,
             shell: nexus_workbench::process::Shell::sh(),
+            watch_notice_limit: WatchNoticeLimit::try_from(Some(10)).unwrap_or_else(|e| panic!("{e}")),
             ..config
         },
     );

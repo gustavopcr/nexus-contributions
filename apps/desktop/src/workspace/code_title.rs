@@ -34,7 +34,6 @@ use crate::workspace::menu_item_hover;
 use crate::workspace::overlay::{Overlay, OverlaySlot};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::h_flex;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -346,12 +345,6 @@ impl Workspace {
             let id = session.id.clone();
             remove_worktree = Some(
                 item("title-remove-worktree", tr("Remove worktree"), at_rest)
-                    .tooltip(|window, cx| {
-                        Tooltip::new(tr(
-                            "Only when nothing would be lost: no uncommitted changes, no unpushed commits",
-                        ))
-                        .build(window, cx)
-                    })
                     .when(at_rest, |row| {
                         row.on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -445,7 +438,13 @@ impl Workspace {
     fn runs_on(&self, session: &CodeSession) -> move_menu::RunsOn {
         move_menu::runs_on(
             session.machine.as_deref(),
-            |machine| self.cloud_machines.iter().any(|candidate| candidate.id == machine),
+            |machine| {
+                self.cloud_ui
+                    .sessions
+                    .machines()
+                    .iter()
+                    .any(|candidate| candidate.id == machine)
+            },
             |machine| self.servers.iter().any(|server| server.id == machine),
         )
     }
@@ -486,18 +485,6 @@ impl Workspace {
         move_menu::move_row_views(self.move_rows(session), pick, palette, cx)
     }
 
-    /// Open session `id`'s menu under its title, on its Move page: the Cloud panel's Move to… opens it.
-    pub(super) fn open_move_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.remember_session_anchor(id, true, cx);
-        self.focus_session_anchor(window, cx);
-        self.open_overlay(Overlay::SessionMenu(super::session_menu::SessionMenu {
-            id: id.to_string(),
-            page: super::session_menu::MenuPage::MoveMachine,
-            in_title: true,
-        }));
-        cx.notify();
-    }
-
     /// "New session on …" in session `id`'s Move page: the new session form, with `target` picked as its own "Runs on"
     /// menu picks it (`run_on`, `pick_cloud`). It opens on the session's repository there when that machine has a copy,
     /// and the cloud takes the project's GitHub repository.
@@ -515,7 +502,7 @@ impl Workspace {
                 None => self.open_new_code(window, cx),
             }
             if !self.new_plain() {
-                self.run_picked(true, cx);
+                self.run_picked(crate::project_groups::RunAt::Cloud, cx);
             }
             self.pick_cloud(window, cx);
         } else if let Some(copy) = move_menu::copy_on(&self.projects, repo.as_deref(), server.as_deref()) {
@@ -525,9 +512,30 @@ impl Workspace {
             if target == move_menu::RunsOn::Here && self.new_plain() {
                 self.leave_cloud(cx);
             } else {
-                self.run_picked(false, cx);
+                let at = server
+                    .clone()
+                    .map_or(crate::project_groups::RunAt::Here, crate::project_groups::RunAt::Server);
+                self.run_picked(at, cx);
                 self.run_on(server.as_deref(), window, cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// Restarts the agent between turns. It is not the person's Stop, which also halts the session's subsessions.
+    pub(super) fn restart_for_subsessions(&mut self, id: &str, cx: &mut Context<Self>) {
+        // A turn may have started since the page was drawn: the page then says to wait.
+        if self
+            .session_by_id(id)
+            .is_some_and(super::session_menu_restart::turn_runs)
+        {
+            return cx.notify();
+        }
+        self.overlay.close_session_menu();
+        match self.runs(id) {
+            // It runs whether or not its answer is read; the transcript says that the agent restarted.
+            Some(runs) => drop(runs.call("wb_stop", serde_json::json!({ "threadId": id, "restart": true }))),
+            None => self.refuse_read_only(cx),
         }
         cx.notify();
     }

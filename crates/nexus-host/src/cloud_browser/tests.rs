@@ -18,10 +18,10 @@ type Calls = Arc<Mutex<Vec<String>>>;
 async fn fake_browser(calls: Calls) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
-    tokio::spawn(async move {
+    nexus_task::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let calls = calls.clone();
-            tokio::spawn(async move {
+            nexus_task::spawn(async move {
                 let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
@@ -116,10 +116,6 @@ fn reply(call: &Value, next_target: &mut u32) -> (Vec<Value>, String) {
                     } else {
                         json!({"type": "text", "name": "q"})
                     }
-                } else if called.starts_with("purchase(") {
-                    let text = if called.contains("buy") { "Buy now" } else { "Search" };
-                    json!({"text": text, "label": "", "title": "", "submits": false, "near": "", "totals": "",
-                           "page": {"url": "https://shop.example.com/", "title": "Shop", "card": false}})
                 } else if called.starts_with("info()") {
                     json!({"logs": ["ready"]})
                 } else {
@@ -141,17 +137,26 @@ struct Fake(u16);
 impl Launch for Fake {
     fn launch(&self, _profile: PathBuf) -> BoxFuture<'static, Result<Launched, String>> {
         let url = format!("ws://127.0.0.1:{}/devtools/browser/fake", self.0);
-        Box::pin(async move { Ok(Launched { url, process: None }) })
+        Box::pin(async move {
+            Ok(Launched {
+                devtools: super::devtools::Devtools::connect(&url).await?,
+                process: None,
+            })
+        })
     }
 }
 
 async fn browsers() -> (Arc<Browsers>, Calls, Hub, PathBuf) {
+    browsers_at_most(MIN_BROWSERS).await
+}
+
+async fn browsers_at_most(most: usize) -> (Arc<Browsers>, Calls, Hub, PathBuf) {
     let calls = Calls::default();
     let port = fake_browser(calls.clone()).await;
     let hub = Hub::new();
     let dir = std::env::temp_dir().join(format!("nh-browser-{}-{}", std::process::id(), port));
     (
-        Browsers::with_launcher(hub.clone(), dir.clone(), Arc::new(Fake(port))),
+        Browsers::with_launcher(hub.clone(), dir.clone(), Arc::new(Fake(port)), most),
         calls,
         hub,
         dir,
@@ -265,7 +270,45 @@ async fn the_agents_calls_drive_the_machines_browser_and_the_app_hears_its_tabs(
 }
 
 #[tokio::test]
-async fn a_secret_field_or_a_purchase_is_refused_on_the_machine() {
+async fn a_full_browser_closes_its_oldest_tab_for_a_new_one() {
+    let (browsers, calls, _hub, dir) = browsers().await;
+    let url = json!({"url": "https://docs.example.com/"});
+    tool(&browsers, "t1", "browser_open", url.clone()).await;
+    for _ in 1..super::machine::MAX_TABS {
+        let new = tool(&browsers, "t1", "browser_new_tab", url.clone()).await;
+        assert_eq!(new["isError"], false, "{new}");
+    }
+    assert!(
+        !calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|call| call == "Target.closeTarget")
+    );
+    let new = tool(&browsers, "t1", "browser_new_tab", url.clone()).await;
+    assert_eq!(new["isError"], false, "a full browser still opens a tab: {new}");
+    let listed = text(&tool(&browsers, "t1", "browser_tabs", json!({})).await);
+    let ids: Vec<&str> = listed["tabs"]
+        .as_array()
+        .expect("tabs")
+        .iter()
+        .filter_map(|tab| tab["tab"].as_str())
+        .collect();
+    assert_eq!(ids.len(), super::machine::MAX_TABS);
+    assert!(!ids.contains(&"t1"), "the oldest tab closed");
+    assert_eq!(listed["active"], text(&new)["tab"], "the new tab is active");
+    assert!(
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|call| call == "Target.closeTarget")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_secret_field_is_refused_on_the_machine_and_a_buy_click_is_not() {
     let (browsers, calls, _hub, dir) = browsers().await;
     tool(
         &browsers,
@@ -283,17 +326,10 @@ async fn a_secret_field_or_a_purchase_is_refused_on_the_machine() {
     .await;
     assert_eq!(secret["isError"], true);
     let said = text(&secret)["error"].as_str().unwrap_or_default().to_string();
-    assert!(said.contains("a password") && said.contains("cloud machine"), "{said}");
+    assert!(said.contains("a password") && said.contains("no window"), "{said}");
+    // A click goes to the page, whatever its control says.
     let bought = tool(&browsers, "t1", "browser_click", json!({"selector": "#buy"})).await;
-    assert_eq!(bought["isError"], true);
-    let said = text(&bought)["error"].as_str().unwrap_or_default().to_string();
-    assert!(
-        said.contains("purchase on shop.example.com") && said.contains("Nothing was bought"),
-        "{said}"
-    );
-    // Neither reached the page; an ordinary click does.
-    let clicked = tool(&browsers, "t1", "browser_click", json!({"selector": "#search"})).await;
-    assert_eq!(clicked["isError"], false, "{clicked}");
+    assert_eq!(bought["isError"], false, "{bought}");
     let calls = calls.lock().expect("calls").clone();
     assert!(!calls.iter().any(|call| call.starts_with("page type(")), "{calls:?}");
     assert_eq!(
@@ -336,12 +372,90 @@ async fn at_most_three_browsers_run_and_the_one_idle_longest_closes() {
         .values()
         .filter(|slot| lock(&slot.machine).is_some())
         .count();
-    assert_eq!(running, MAX_BROWSERS);
+    assert_eq!(running, MIN_BROWSERS);
+    // Each browser that runs keeps the machine awake.
+    let mut held: Vec<String> = browsers.claims().into_iter().map(|claim| claim.thread).collect();
+    held.sort();
+    assert_eq!(held, ["b", "c", "d"]);
+    assert!(
+        browsers
+            .claims()
+            .iter()
+            .all(|claim| claim.work == nexus_workbench::lease::Work::Browser)
+    );
     // Idle ones close; the next call starts its browser again.
     browsers.close_idle(Duration::ZERO).await;
     assert!(lock(&browsers.slots).values().all(|slot| lock(&slot.machine).is_none()));
+    assert!(browsers.claims().is_empty(), "a closed browser holds nothing");
     let listed = text(&tool(&browsers, "a", "browser_tabs", json!({})).await);
     assert_eq!(listed["tabs"].as_array().map(Vec::len), Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_fourth_browser_waits_for_a_busy_one_to_become_idle() {
+    let (browsers, _calls, _hub, dir) = browsers().await;
+    let mut acting = Vec::new();
+    for thread in ["a", "b", "c"] {
+        tool(&browsers, thread, "browser_tabs", json!({})).await;
+        acting.push(browsers.slot(thread));
+    }
+    let mut held = Vec::new();
+    for slot in &acting {
+        held.push(slot.acting.lock().await);
+    }
+    // Every browser acts: a call of another session is refused only after the wait.
+    tokio::time::pause();
+    let refused = tool(&browsers, "d", "browser_tabs", json!({})).await;
+    tokio::time::resume();
+    assert_eq!(refused["isError"], true, "{refused}");
+    // One action ends while two other sessions wait: each gets a browser in turn, and no more than the most run.
+    let end = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.clear();
+    };
+    let (d, e, ()) = tokio::join!(
+        tool(&browsers, "d", "browser_tabs", json!({})),
+        tool(&browsers, "e", "browser_tabs", json!({})),
+        end
+    );
+    for result in [&d, &e] {
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    let running = lock(&browsers.slots)
+        .values()
+        .filter(|slot| lock(&slot.machine).is_some())
+        .count();
+    assert_eq!(running, MIN_BROWSERS);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A 32 GB machine runs a browser per 2 GB: four sessions' browsers run together, and none closes for another.
+#[tokio::test]
+async fn a_machine_with_more_memory_runs_more_browsers_at_once() {
+    let most = most_browsers(Some(32 * 1024 * 1024));
+    assert_eq!(most, 16);
+    let (browsers, _calls, hub, dir) = browsers_at_most(most).await;
+    let mut pushes = hub.subscribe();
+    for thread in ["a", "b", "c", "d"] {
+        tool(&browsers, thread, "browser_tabs", json!({})).await;
+    }
+    let mut closed = Vec::new();
+    while let Ok(Ok(push)) = tokio::time::timeout(Duration::from_millis(100), pushes.recv()).await {
+        let push: Value = serde_json::from_str(&push).expect("json");
+        if push["payload"]["tabs"] == json!([]) {
+            closed.push(push["payload"]["thread"].clone());
+        }
+    }
+    assert_eq!(closed, Vec::<Value>::new(), "no browser closed for another");
+    let running = lock(&browsers.slots)
+        .values()
+        .filter(|slot| lock(&slot.machine).is_some())
+        .count();
+    assert_eq!(running, 4);
+    // A small machine, or one whose memory cannot be read, still runs three.
+    assert_eq!(most_browsers(Some(4 * 1024 * 1024)), MIN_BROWSERS);
+    assert_eq!(most_browsers(None), MIN_BROWSERS);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -355,7 +469,7 @@ async fn a_cloud_relay_runs_browser_calls_on_the_machine_not_in_the_app() {
     relay.browse_here(browsers);
     let token = relay.grant("t1", "gw|acme", "ns_1", "me");
     let address = relay.address();
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = nexus_task::spawn_blocking(move || {
         let request = json!({"token": token, "message": {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": {"name": "browser_open", "arguments": {"url": "https://shop.example.com/"}}}});
         app_socket::relay(&address, &request, Duration::from_secs(20)).expect("a reply")
@@ -372,7 +486,7 @@ async fn a_cloud_relay_runs_browser_calls_on_the_machine_not_in_the_app() {
     // Other tools still go to the app: with none connected, they say so at once.
     drop(pushes);
     let token = relay.grant("t1", "gw|acme", "ns_1", "me");
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = nexus_task::spawn_blocking(move || {
         let request = json!({"token": token, "tools": nexus_workbench::mcp_servers::PULL_REQUEST_TOOLS,
             "message": {"jsonrpc": "2.0", "id": 5}});
         app_socket::relay(&address, &request, Duration::from_secs(20)).expect("a reply")
@@ -390,21 +504,36 @@ fn the_browser_is_found_in_the_image_and_its_port_read() {
     let build = home.join(".nexus/browsers/chromium-1234/chrome-linux64");
     std::fs::create_dir_all(&build).expect("dirs");
     std::fs::write(build.join("chrome"), "").expect("file");
-    assert_eq!(program(None, "".into(), &home), Some(build.join("chrome")));
+    assert_eq!(program(None, "".into(), Vec::new(), &home), Some(build.join("chrome")));
     // Chrome on the path wins over Playwright's.
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
     std::fs::write(bin.join("google-chrome"), "").expect("file");
     assert_eq!(
-        program(None, bin.clone().into_os_string(), &home),
+        program(None, bin.clone().into_os_string(), Vec::new(), &home),
         Some(bin.join("google-chrome"))
     );
     // The variable wins over both, when it names a file.
     assert_eq!(
-        program(Some(build.join("chrome")), bin.clone().into_os_string(), &home),
+        program(
+            Some(build.join("chrome")),
+            bin.clone().into_os_string(),
+            Vec::new(),
+            &home
+        ),
         Some(build.join("chrome"))
     );
-    assert_eq!(program(None, "".into(), &home.join("none")), None);
+    assert_eq!(program(None, "".into(), Vec::new(), &home.join("none")), None);
+    // A Mac's or Windows's Chrome is on no `PATH`.
+    assert_eq!(
+        program(
+            None,
+            "".into(),
+            vec![home.join("absent"), build.join("chrome")],
+            &home.join("none")
+        ),
+        Some(build.join("chrome"))
+    );
     let _ = std::fs::remove_dir_all(&home);
 
     assert_eq!(
@@ -424,11 +553,76 @@ fn the_browser_is_found_in_the_image_and_its_port_read() {
     }
     let flags = super::launch::arguments(std::path::Path::new("/tmp/p"));
     assert!(flags.contains(&"--headless=new".to_string()));
-    assert!(flags.contains(&"--remote-debugging-address=127.0.0.1".to_string()));
+    #[cfg(unix)]
+    assert!(
+        !flags.iter().any(|flag| flag.contains("remote-debugging-port")),
+        "no port that another user of the machine can reach"
+    );
     assert!(
         !flags.iter().any(|flag| flag.contains("no-sandbox")),
         "the sandbox stays on"
     );
+}
+
+/// A stand-in for Chromium: it answers each call on the pipes Chromium uses, and stops when they close.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_is_reached_over_its_pipes() {
+    let home = tempfile::tempdir().expect("a folder");
+    let program = home.path().join("chrome");
+    nexus_workbench::process::write_fake_script(
+        &program,
+        r#"#!/usr/bin/env python3
+import json, os
+rest = b""
+while True:
+    part = os.read(3, 65536)
+    if not part:
+        break
+    rest += part
+    while b"\0" in rest:
+        call, rest = rest.split(b"\0", 1)
+        call = json.loads(call)
+        os.write(4, json.dumps({"method": "Seen", "params": call["method"]}).encode() + b"\0")
+        result = {"text": "\u00e9" * 200000}
+        reply = json.dumps({"id": call["id"], "result": result}).encode() + b"\0"
+        while reply:
+            reply = reply[os.write(4, reply):]
+"#,
+    );
+    let mut command = super::launch::command(&program, home.path());
+    let mut process = command.kill_on_drop(true).spawn().expect("a process");
+    let devtools = super::launch::ready(&mut process, home.path()).await.expect("ready");
+    let mut events = devtools.events();
+    let result = devtools.call(None, "Page.enable", json!({})).await.expect("an answer");
+    assert_eq!(result["text"].as_str().map(|text| text.chars().count()), Some(200_000));
+    assert_eq!(events.recv().await.expect("an event")["params"], "Page.enable");
+    drop(devtools);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), process.wait()).await;
+    assert!(ended.is_ok(), "the browser outlives its connection");
+
+    // One that stops before it answers is no browser, and says so at once.
+    nexus_workbench::process::write_fake_script(&program, "#!/bin/sh\nexit 6\n");
+    let mut process = super::launch::command(&program, home.path())
+        .spawn()
+        .expect("a process");
+    let started = std::time::Instant::now();
+    assert!(super::launch::ready(&mut process, home.path()).await.is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browser_stopped_by_its_sandbox_says_what_to_do() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let killed = std::process::ExitStatus::from_raw(6);
+    let said = "[1:1:FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on Ubuntu 23.10+ ...";
+    let here = super::launch::Chromium::ThisComputer.stopped(killed, said);
+    assert!(here.contains("sandbox") && here.contains("open Nexus"), "{here}");
+    let cloud = super::launch::Chromium::CloudMachine.stopped(killed, said);
+    assert!(cloud.contains("sandbox") && !cloud.contains("open Nexus"), "{cloud}");
+    let other = super::launch::Chromium::ThisComputer.stopped(killed, "out of memory");
+    assert!(other.contains("signal: 6"), "{other}");
 }
 
 #[test]
@@ -448,4 +642,24 @@ fn popups_join_the_tabs_and_closed_pages_leave() {
         tabs,
         vec![("t2".to_string(), "https://a.example/".to_string(), String::new(), true)]
     );
+}
+
+#[tokio::test]
+async fn parallel_calls_on_one_session_wait_their_turn_instead_of_failing() {
+    let (browsers, _calls, _hub, dir) = browsers().await;
+    // The first call holds the session while it starts the browser; the others arrive meanwhile.
+    let (opened, tabs, read) = tokio::join!(
+        tool(
+            &browsers,
+            "t1",
+            "browser_open",
+            json!({"url": "https://shop.example.com/"})
+        ),
+        tool(&browsers, "t1", "browser_tabs", json!({})),
+        tool(&browsers, "t1", "browser_read", json!({})),
+    );
+    for result in [&opened, &tabs, &read] {
+        assert_eq!(result["isError"], false, "{result}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

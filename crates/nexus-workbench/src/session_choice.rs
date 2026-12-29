@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+#[cfg(test)]
 use crate::event::{PermissionMode, SessionAgent, Via};
 use crate::linked::cloud::{ChildTransport, Location};
-use crate::linked::{ChildAdmission, OrchCode, OrchError, StartChild, keyed_id};
+use crate::linked::{ChildAdmission, OrchCode, OrchError, StartChild, keyed_id, start_account};
 use crate::{Result, Workbench};
 
 mod place;
@@ -19,6 +20,10 @@ pub use place::{StartPlace, resolve as resolve_place};
 pub const FEATURE: &str = "session-start-choice";
 /// A host whose start card carries a place (`location`, `cloud`) and takes one back says so in its features.
 pub const PLACE_FEATURE: &str = "session-start-place";
+
+/// Why an answer is refused: the request closed, or it has an answer.
+pub(crate) const NOT_WAITING: &str = "That session-start request is no longer waiting.";
+pub(crate) const ANSWERED: &str = "That request already has an answer.";
 
 /// An opaque credential identity, never the credential itself. A new sign-in conservatively asks again.
 pub fn sign_in_identity(token: &str) -> String {
@@ -51,61 +56,13 @@ impl Preference {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StartChoice {
-    pub id: String,
-    pub title: String,
-    pub prompt: String,
-    pub agent: SessionAgent,
-    /// Who pays for the child: Gateway, or the person's own plan for `agent`. None from an older host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<Via>,
-    pub model: Option<String>,
-    pub permission_mode: PermissionMode,
-    pub workspace: String,
-    pub can_remember: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cross_project: bool,
-    /// The pull request whose review the child joins: the card says so, and no saved answer skips it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<u64>,
-    /// Where the child runs unless the person picks another place on the card: `local` or `cloud`. None from an
-    /// older host, and for a review child, which always runs here: the card shows no Runs on choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<Location>,
-    /// Whether this host can start the child in the cloud at all. The app greys Cloud when it can't, or when Gateway
-    /// says why no cloud machine can start.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cloud: bool,
-}
+pub use nexus_session_types::session_choice::StartChoice;
 
 /// The person's answer on the card: whether, and the place picked there (None: the place the card showed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Answer {
     choice: Preference,
     location: Option<Location>,
-}
-
-impl StartChoice {
-    /// Where the child works, as the start card says it.
-    pub fn place(&self) -> String {
-        match self.review {
-            Some(number) => format!("Review subsession of pull request #{number} in {}", self.workspace),
-            None => format!("New worktree in {}", self.workspace),
-        }
-    }
-
-    /// Who pays, as the start card says it: "your ChatGPT plan" or "Nexus". None from an older host.
-    pub fn payer(&self) -> Option<String> {
-        match self.via? {
-            Via::Subscription => self
-                .agent
-                .coding()
-                .map(|agent| format!("your {} plan", agent.entry().identity.plan)),
-            Via::Nexus => Some("Nexus".to_string()),
-        }
-    }
 }
 
 /// Keyboard answers for a focused session-start card. Menus and composition keep their keys.
@@ -238,10 +195,21 @@ struct Pending {
     grant: String,
     choice: StartChoice,
     answer: watch::Sender<Option<Answer>>,
+    /// Arrival order: the card shows the oldest request first, and a later one never takes its place.
+    seq: u64,
 }
 #[derive(Default)]
 pub(crate) struct Choices {
     pending: HashMap<String, Pending>,
+    next: u64,
+}
+impl Choices {
+    /// Adds a request behind every waiting one.
+    fn admit(&mut self, id: String, mut pending: Pending) {
+        self.next += 1;
+        pending.seq = self.next;
+        self.pending.insert(id, pending);
+    }
 }
 
 /// Dropping a cancelled call removes its card. A restart cannot resurrect an unanswered request.
@@ -262,6 +230,13 @@ fn cancelled() -> OrchError {
         "The session-start request ended. Ask again if the work is still needed.",
     )
 }
+/// The person closed the card without an answer: the agent hears at once, not at its tool timeout.
+fn dismissed() -> OrchError {
+    OrchError::new(
+        OrchCode::Halted,
+        "The person dismissed this session-start request. No session was created. Do not ask again unless the person asks for it.",
+    )
+}
 fn here() -> Value {
     json!({"choice": "here", "status": "continue_here", "message": "The person chose Do it here. Continue this task in the current session. No child session was created."})
 }
@@ -271,17 +246,41 @@ impl Workbench {
         self.inner.session_choices.lock().unwrap_or_else(|p| p.into_inner())
     }
     pub(crate) fn pending_session_choices(&self, parent: &str) -> Vec<StartChoice> {
-        let mut choices: Vec<_> = self
-            .choices()
+        let choices = self.choices();
+        let mut pending: Vec<_> = choices
             .pending
             .values()
             .filter(|p| {
-                p.parent == parent && self.in_scope(&p.scope) && p.identity == self.inner.host.session_choice_identity()
+                p.parent == parent && self.in_org(&p.scope) && p.identity == self.inner.host.session_choice_identity()
             })
-            .map(|p| p.choice.clone())
             .collect();
-        choices.sort_by(|a, b| a.id.cmp(&b.id));
-        choices
+        pending.sort_by_key(|p| p.seq);
+        pending.into_iter().map(|p| p.choice.clone()).collect()
+    }
+
+    /// The person closed the card (×): the waiting `start_session` call ends at once with [`dismissed`], and no
+    /// session starts. Refused once the request has an answer, which then goes on.
+    pub fn dismiss_session_start(&self, parent: &str, request: &str) -> Result<()> {
+        let removed = {
+            let mut choices = self.choices();
+            let waiting = choices.pending.get(request).is_some_and(|p| {
+                p.parent == parent
+                    && self.in_org(&p.scope)
+                    && p.identity == self.inner.host.session_choice_identity()
+                    && self.holds_grant(parent, &p.grant)
+            });
+            if !waiting {
+                return Err(NOT_WAITING.into());
+            }
+            if choices.pending[request].answer.borrow().is_some() {
+                return Err(ANSWERED.into());
+            }
+            // Dropping its sender wakes the waiting call.
+            choices.pending.remove(request)
+        };
+        drop(removed);
+        self.emit_summary(parent);
+        Ok(())
     }
     pub fn session_start_preference(&self, project: &str) -> Result<Preference> {
         self.project(project)?;
@@ -356,13 +355,13 @@ impl Workbench {
             .get(request)
             .filter(|p| {
                 p.parent == parent
-                    && self.in_scope(&p.scope)
+                    && self.in_org(&p.scope)
                     && p.identity == self.inner.host.session_choice_identity()
                     && self.holds_grant(parent, &p.grant)
             })
-            .ok_or("That session-start request is no longer waiting.")?;
+            .ok_or(NOT_WAITING)?;
         if pending.answer.borrow().is_some() {
-            return Err("That request already has an answer.".into());
+            return Err(ANSWERED.into());
         }
         if (location.is_some() || place.is_some()) && pending.choice.location.is_none() {
             return Err("This session starts here: it has no other place to pick.".into());
@@ -390,22 +389,6 @@ impl Workbench {
         Ok(())
     }
 
-    /// The MCP start tool. `placement` is where the agent asks the child to run (its `location`, else the project's Runs
-    /// on default). The person's choice settles whether, and where: the saved place for the project wins over the
-    /// agent's request ([`StartPlace`]), and the card lets the person pick either place.
-    pub(crate) async fn request_placed_start(
-        &self,
-        parent: &str,
-        child: StartChild,
-        placement: crate::linked::cloud::Placement,
-        grant: &str,
-        identity: Option<String>,
-    ) -> std::result::Result<Value, OrchError> {
-        let requested = self.place_child(parent, &placement)?;
-        self.request_session_start(parent, child, grant, identity, requested)
-            .await
-    }
-
     /// Starts the admitted `child` on `transport` and answers the tool.
     async fn start_placed(
         &self,
@@ -413,8 +396,13 @@ impl Workbench {
         child: StartChild,
         project: &str,
         transport: ChildTransport,
+        account: Option<&str>,
+        origin: Option<&crate::app_actions::setup_rights::Origin>,
     ) -> std::result::Result<Value, OrchError> {
         if transport == ChildTransport::Gateway {
+            if account.is_some() {
+                return Err(start_account::route_refusal("Cloud subsession placement"));
+            }
             // A refusal names the place: the person may have picked Cloud on the card for a local request.
             let started = self
                 .start_child_on(parent, child, transport)
@@ -429,14 +417,17 @@ impl Workbench {
             );
         }
         // Its branch is named before its worktree is made: the reply gives it although the worktree comes after.
-        self.start_child_with_project(parent, child, Some(project))
-            .await
-            .map(|started| {
-                let runs_as = self.runs_as(&started.summary);
-                let branch = started.branch.or_else(|| started.summary.worktree.map(|w| w.branch));
-                json!({"choice":"new", "session_id":started.summary.id, "branch":branch, "location":"local",
-                   "status":"starting", "runsAs":runs_as})
-            })
+        let started = self
+            .start_child_with_project(parent, child, Some(project), account, origin)
+            .await?;
+        let runs_as = self.runs_as(&started.summary);
+        let branch = started.branch.or_else(|| started.summary.worktree.map(|w| w.branch));
+        let mut reply = json!({"choice":"new", "session_id":started.summary.id, "branch":branch, "location":"local",
+            "status":"starting", "runsAs":runs_as});
+        if let Some(account) = started.account {
+            reply["account"] = json!(account);
+        }
+        Ok(reply)
     }
 
     fn previous_start_choice(
@@ -445,6 +436,7 @@ impl Workbench {
         child: &StartChild,
         identity: Option<&str>,
         key: &str,
+        account: Option<&str>,
     ) -> std::result::Result<Option<Value>, OrchError> {
         let parent = &caller.summary.id;
         if let Some(identity) = identity
@@ -456,26 +448,44 @@ impl Workbench {
         }
         // A keyed child already exists: a lost reply never causes another choice or another child.
         let Some(existing) = self.reader().thread(&keyed_id(parent, key))? else {
+            if account.is_some() && self.store().cloud_child_by_key(parent, key)?.is_some() {
+                return Err(start_account::route_refusal("The existing cloud subsession"));
+            }
             return Ok(None);
         };
         self.caller_trusted(caller)?
             .check_target(self, child.project.as_deref())?;
+        let account = self.retry_start_account(&existing, child.agent, account)?;
         let runs_as = self.runs_as(&existing.summary);
-        Ok(Some(
-            json!({"choice":"new", "session_id":existing.summary.id, "branch":existing.summary.worktree.map(|w|w.branch), "status":existing.summary.status, "runsAs":runs_as}),
-        ))
+        let mut reply = json!({"choice":"new", "session_id":existing.summary.id,
+            "branch":existing.summary.worktree.map(|w|w.branch), "status":existing.summary.status, "runsAs":runs_as});
+        if let Some(account) = account {
+            reply["account"] = json!(account);
+        }
+        Ok(Some(reply))
     }
 
-    /// Used by the authenticated MCP start tool. The start_child admission checks still apply after consent.
-    /// Refused for an unknown or ambiguous explicit model (`unknown_model`).
-    pub(crate) async fn request_session_start(
+    /// The authenticated MCP start tool. The person's saved place and answer settle where the child runs.
+    /// An account selection needs a local plan route. Admission checks it again after consent.
+    pub(crate) async fn request_placed_start(
         &self,
         parent: &str,
         mut child: StartChild,
-        grant: &str,
-        identity: Option<String>,
-        requested: ChildTransport,
+        placement: crate::linked::cloud::Placement,
+        account: Option<&str>,
+        caller_grant: &crate::orchestra::Grant,
+        origin: Option<&crate::app_actions::setup_rights::Origin>,
     ) -> std::result::Result<Value, OrchError> {
+        let grant = &caller_grant.agent_id;
+        let identity = caller_grant.choice_identity.clone();
+        self.allow_nexus(&self.record(parent)?, child.agent)?;
+        let requested = self.place_child(parent, &placement).map_err(|error| {
+            if account.is_some() && error.gateway_code.as_deref() == Some("device_unavailable") {
+                start_account::route_refusal("Placement on another computer")
+            } else {
+                error
+            }
+        })?;
         let key = child.key.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if key.is_empty() || key.chars().count() > crate::linked::MAX_KEY {
             return Err(OrchError::new(
@@ -491,7 +501,13 @@ impl Workbench {
         if !self.in_scope(&record.scope) {
             return Err(cancelled());
         }
-        if let Some(answer) = self.previous_start_choice(&record, &child, identity.as_deref(), &key)? {
+        if account.is_some() {
+            start_account::check_support(child.agent)?;
+            if placement.location == Location::Cloud {
+                return Err(start_account::route_refusal("Cloud subsession placement"));
+            }
+        }
+        if let Some(answer) = self.previous_start_choice(&record, &child, identity.as_deref(), &key, account)? {
             return Ok(answer);
         }
         let model = self
@@ -509,7 +525,7 @@ impl Workbench {
         if identity != self.inner.host.session_choice_identity() {
             return Err(cancelled());
         }
-        if let Some(answer) = self.previous_start_choice(&record, &child, identity.as_deref(), &key)? {
+        if let Some(answer) = self.previous_start_choice(&record, &child, identity.as_deref(), &key, account)? {
             return Ok(answer);
         }
         // A fresh app has no catalog until one is asked for: load it, as `start_child` does, so the first child is not
@@ -523,6 +539,7 @@ impl Workbench {
             identity.as_deref(),
             &record.summary.project_id,
             requested,
+            account.is_none(),
         )? == ChildTransport::Gateway
         {
             // A cloud child makes no worktree here. A local start the card picks instead is admitted in full again.
@@ -545,8 +562,20 @@ impl Workbench {
         // pull request's checkout.
         let placed = match review {
             Some(_) => ChildTransport::Local,
-            None => self.placed(&record.scope, identity.as_deref(), &project.id, requested)?,
+            None => self.placed(
+                &record.scope,
+                identity.as_deref(),
+                &project.id,
+                requested,
+                account.is_none(),
+            )?,
         };
+        if let Some(selector) = account {
+            if placed == ChildTransport::Gateway {
+                return Err(start_account::route_refusal("Cloud subsession placement"));
+            }
+            self.select_start_account(child.agent, preview.summary.via, selector)?;
+        }
         let saved = self.saved_session_start_preference(&record.scope, identity.as_deref(), &project.id)?;
         let cross_project = project.id != record.summary.project_id;
         let preference = if !cross_project {
@@ -563,32 +592,32 @@ impl Workbench {
         let answer = if preference == Preference::Ask {
             let id = uuid::Uuid::new_v4().to_string();
             let (answer, mut received) = watch::channel(None);
-            self.choices().pending.insert(
-                id.clone(),
-                Pending {
-                    parent: parent.into(),
-                    scope: record.scope.clone(),
-                    identity: identity.clone(),
-                    project: project.id.clone(),
-                    grant: grant.into(),
-                    choice: StartChoice {
-                        id: id.clone(),
-                        title: preview.summary.title,
-                        prompt: child.prompt.clone(),
-                        agent: child.agent,
-                        via: Some(preview.summary.via),
-                        model: preview.summary.model,
-                        permission_mode: preview.summary.permission_mode,
-                        workspace,
-                        can_remember: identity.is_some() && review.is_none(),
-                        cross_project,
-                        review,
-                        location: review.is_none().then(|| place::location_of(placed)),
-                        cloud: review.is_none() && self.offers_cloud(),
-                    },
-                    answer,
+            let pending = Pending {
+                seq: 0,
+                parent: parent.into(),
+                scope: record.scope.scope().to_owned(),
+                identity: identity.clone(),
+                project: project.id.clone(),
+                grant: grant.into(),
+                choice: StartChoice {
+                    id: id.clone(),
+                    title: preview.summary.title,
+                    prompt: child.prompt.clone(),
+                    agent: child.agent,
+                    via: Some(preview.summary.via),
+                    model: preview.summary.model,
+                    permission_mode: preview.summary.permission_mode,
+                    workspace,
+                    can_remember: identity.is_some() && review.is_none(),
+                    cross_project,
+                    review,
+                    location: review.is_none().then(|| place::location_of(placed)),
+                    cloud: account.is_none() && review.is_none() && self.offers_cloud(),
                 },
-            );
+                answer,
+            };
+            // Not held across an await: the guard is not `Send`.
+            self.choices().admit(id.clone(), pending);
             let _open = OpenChoice {
                 workbench: self.clone(),
                 parent: parent.into(),
@@ -599,7 +628,8 @@ impl Workbench {
             loop {
                 tokio::select! {
                     changed = received.changed() => {
-                        if changed.is_err() { return Err(cancelled()); }
+                        // Only `dismiss_session_start` drops the sender while this call waits.
+                        if changed.is_err() { return Err(dismissed()); }
                         let answer = *received.borrow_and_update();
                         if let Some(answer) = answer { break answer; }
                     }
@@ -630,7 +660,8 @@ impl Workbench {
             Some(location) if review.is_none() => place::transport_of(location, placed),
             _ => placed,
         };
-        self.start_placed(parent, child, &project.id, transport).await
+        self.start_placed(parent, child, &project.id, transport, account, origin)
+            .await
     }
 }
 

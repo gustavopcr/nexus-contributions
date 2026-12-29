@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use nexus_workbench::project_files::{self, SearchMatch, SearchResult};
+use nexus_workbench::project_files::{SearchMatch, SearchResult};
 
 use super::project_files::{
     PICKER_LIMIT, group_matches, in_folder, in_name, match_ranges, match_span, offered, pick_files, picker_query,
@@ -25,6 +25,7 @@ use crate::motion;
 use crate::palette::Palette;
 use crate::side::Place;
 use crate::side::files::recent::recent_then_changed;
+use crate::ui::tooltip::Tip as _;
 
 /// How long typing must pause before a search runs (`SEARCH_DELAY_MS`).
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -147,10 +148,10 @@ impl FilePicker {
         let read: Task<Listed> = match &self.place {
             Place::Here(Err(error)) => Task::ready((Err(error.clone()), HashMap::new())),
             Place::Here(Ok(folder)) => {
-                let dir = folder.path.clone();
+                let folder = folder.clone();
                 cx.background_executor().spawn(async move {
-                    let list = nexus_workbench::files::list(&dir).map(|list| (list.files, list.truncated));
-                    (list, crate::side::files::git_status(&dir))
+                    let list = folder.files(nexus_workbench::files::list).await;
+                    (list, crate::side::files::git_status(&folder.path))
                 })
             }
             Place::Server(server) => {
@@ -240,7 +241,7 @@ impl FilePicker {
                 Place::Here(Err(error)) => Err(error),
                 Place::Here(Ok(folder)) => {
                     cx.background_executor()
-                        .spawn(async move { project_files::search(&folder.path, &query, case_sensitive) })
+                        .spawn(async move { folder.search(&query, case_sensitive).await })
                         .await
                 }
                 Place::Server(server) => server.search(&query, case_sensitive).await,
@@ -628,9 +629,7 @@ impl Render for FilePicker {
                         .cursor_pointer()
                         .when(case, |button| button.bg(palette.selected))
                         .hover(|button| button.bg(palette.hover))
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Match case").build(window, cx)
-                        })
+                        .tip_icon("Match case")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_case(cx)))
                         .child(Icon::new(Lucide::CaseSensitive).size(px(16.)).text_color(if case {
                             palette.foreground

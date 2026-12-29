@@ -6,7 +6,7 @@
 
 use gpui_kit::Context;
 use nexus_client::bot_work::UpdateBotRequest;
-use nexus_client::bots::{self, Bot};
+use nexus_client::bots::{self, Bot, BotPays};
 use nexus_client::error::Error;
 use nexus_desktop_services::gateway_call::Verb;
 
@@ -51,6 +51,35 @@ impl Bots {
         cx.notify();
     }
 
+    /// Change who pays for bot `id`: every run from now on, its schedules and waiting messages too. The run at work
+    /// keeps its payer. A refusal shows as [`Bots::saving`]. Ends with [`BotsEvent::Updated`].
+    pub fn set_pays(&mut self, id: &str, pays: BotPays, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else {
+            return;
+        };
+        let body = UpdateBotRequest {
+            pays: Some(pays),
+            ..Default::default()
+        };
+        let body = serde_json::to_value(&body).ok();
+        let call = gateway.write_keyed(Verb::Patch, bots::one(id), body, uuid::Uuid::new_v4().to_string());
+        let key = id.to_string();
+        self.saving.insert(key.clone(), WriteState::Sending);
+        self.call(Call::Save(key.clone()), call, cx, move |this, answer, cx| {
+            let state = match answer.map(|value| bots::read_bot(&value)) {
+                Ok(Some(bot)) => {
+                    this.put(bot);
+                    WriteState::Idle
+                }
+                Ok(None) => WriteState::Failed("Nexus answered with no bot. Try again.".into()),
+                Err(error) => WriteState::Failed(error),
+            };
+            this.saving.insert(key.clone(), state);
+            cx.emit(BotsEvent::Updated(key));
+        });
+        cx.notify();
+    }
+
     /// Delete bot `id`. The bot stays in the list until Gateway answers.
     pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else {
@@ -80,6 +109,7 @@ impl Bots {
     /// Take bot `id` out of the list, with everything read or sent for it. Its calls still running land in maps nobody
     /// reads, and go with the next organization. Returns the bot that left, if it was listed.
     fn forget(&mut self, id: &str) -> Option<Bot> {
+        self.list_writes += 1;
         let gone = match &mut self.list {
             Load::Ready(list) => list.iter().position(|bot| bot.id == id).map(|at| list.remove(at)),
             _ => None,
@@ -89,6 +119,8 @@ impl Bots {
         self.chats.remove(id);
         self.toggling.remove(id);
         self.saving.remove(id);
+        self.picking.remove(id);
+        self.model_marks.remove(id);
         self.sending.remove(id);
         self.renaming.remove(id);
         self.deleting.remove(id);

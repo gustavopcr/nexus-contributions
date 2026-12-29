@@ -29,6 +29,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> FixTerminal {
+        // First-run onboarding has no Workbench: the step runs in a terminal under the plans, where it is seen.
+        if self.onboarding.active() {
+            let dir = step.cwd.clone().unwrap_or_else(|| self.side.dir.clone());
+            #[cfg(not(test))]
+            let shell = cx.new(|cx| Terminal::run_once(dir, &step.command, cx));
+            // A real PTY reader can wake GPUI's test scheduler from another thread: tests end the step themselves.
+            #[cfg(test)]
+            let shell = cx.new(|cx| Terminal::for_view_test(dir, cx));
+            let handle = shell.read(cx).focus_handle().clone();
+            window.focus(&handle, cx);
+            let name = step.name.clone().unwrap_or_else(|| step.command.clone());
+            self.onboarding.show_install(name.into(), shell.clone());
+            cx.notify();
+            return FixTerminal::Shell(shell);
+        }
+        if self.terminal_waits_for_wake(cx) {
+            return FixTerminal::Refused;
+        }
         self.reveal_manual_workbench();
         self.sync_side(window, cx);
         if let Some(commands) = self.ensure_shared_terminal(window, cx) {
@@ -46,6 +64,10 @@ impl Workspace {
         let (command, name) = (step.command.clone(), step.name.clone());
         if self.route_commands_action(window, cx, move |commands, cx| commands.run(command, name, cx)) {
             return FixTerminal::Elsewhere;
+        }
+        if super::super::cloud_unmade::open(self) {
+            self.show_cloud_unmade_note(cx);
+            return FixTerminal::Refused;
         }
         // A folder's own shells are the bottom panel's when it is on; a draft's stay its Commands tab.
         let set = if !self.side.bottom_beta || self.side.shows_commands() {

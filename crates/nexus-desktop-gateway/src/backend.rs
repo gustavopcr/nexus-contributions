@@ -42,6 +42,9 @@ impl ExecutionAuthority {
     pub fn current(&self) -> bool {
         self.epoch.load(std::sync::atomic::Ordering::SeqCst) == self.expected
     }
+    pub(crate) fn same_read(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.epoch, &other.epoch) && self.expected == other.expected
+    }
     pub fn matches(&self, epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> bool {
         std::sync::Arc::ptr_eq(&self.epoch, epoch) && self.current()
     }
@@ -56,6 +59,10 @@ pub enum AccountCredential {
 }
 
 pub use crate::services::gateway_call::{DetailedRequest, Request};
+
+/// A fresh response and its own entity tag. Never substitute the tag of a later read.
+pub type VersionedRead =
+    std::pin::Pin<Box<dyn std::future::Future<Output = nexus_client::Result<(Value, Option<String>)>>>>;
 /// The app's current authenticated client, read in memory when a session starts.
 pub type SessionClient = std::sync::Arc<dyn Fn() -> Option<nexus_client::Client> + Send + Sync>;
 
@@ -123,6 +130,11 @@ pub trait Backend: Send + Sync {
     /// A fingerprint of the signed-in credential, which names the session browser's website profile; `None` while
     /// signed out or when a pinned execution side was revoked.
     fn marker(&self) -> Option<String>;
+    /// The fingerprint that the session engine knows this sign-in by (`secrets::sign_in`): whose sessions the window
+    /// shows. `None` as [`Self::marker`].
+    fn signed_in_as(&self) -> Option<String> {
+        None
+    }
     /// The live credential generation captured by UI account contexts.
     fn account_credential(&self) -> Option<AccountCredential> {
         #[cfg(any(test, feature = "test-support"))]
@@ -136,6 +148,10 @@ pub trait Backend: Send + Sync {
     }
     /// Nexus UI's site (the UI's address without `/app`).
     fn site_url(&self) -> String;
+    /// The core protocol's connection, up or not. None: go on over the REST API ([`crate::Gateway::core`]).
+    fn core(&self) -> Option<nexus_protocol_client::Client> {
+        None
+    }
     /// The first refusal of this app's version (`services/revoked.rs`). Backends that never refuse it have none.
     fn revoked(&self) -> Option<std::sync::Arc<crate::revoked::Latch>> {
         None
@@ -162,10 +178,26 @@ pub trait Backend: Send + Sync {
     fn request_typed(&self, verb: Verb, path: String, body: Option<Value>) -> DetailedRequest {
         self.request_detailed(verb, path, body)
     }
+    /// Backends without response headers can show the value but cannot authorize a versioned edit.
+    fn read_versioned(&self, path: String) -> VersionedRead {
+        let read = self.request_typed(Verb::Get, path, None);
+        Box::pin(async move { read.await.map(|value| (value, None)) })
+    }
     /// `request_typed` for a write sent with `key` as its `Idempotency-Key`, kept by the caller across tries, so a step
     /// tried again later is applied once. A backend with no keys of its own sends it as `request_typed` does.
     fn write_keyed(&self, verb: Verb, path: String, body: Option<Value>, _key: String) -> DetailedRequest {
         self.request_typed(verb, path, body)
+    }
+    /// `write_keyed` with the caller's own `If-Match`. A backend that keeps no tags sends it as `write_keyed` does.
+    fn write_matched(
+        &self,
+        verb: Verb,
+        path: String,
+        body: Option<Value>,
+        key: String,
+        _if_match: String,
+    ) -> DetailedRequest {
+        self.write_keyed(verb, path, body, key)
     }
     fn request_detailed(&self, verb: Verb, path: String, body: Option<Value>) -> DetailedRequest {
         let request = self.request(verb, path, body);
@@ -371,6 +403,10 @@ pub trait Backend: Send + Sync {
     fn load_month_report(&self);
     /// `MonthReportSaved`: the switch, after the change.
     fn set_month_report(&self, on: bool);
+    /// `ColourTheme`: the colour theme on the person's account. A backend without one sends nothing.
+    fn load_colour_theme(&self) {}
+    /// `ColourThemeSaved`: save `{ selected, imported }`. A backend without one sends nothing.
+    fn set_colour_theme(&self, _choice: serde_json::Value) {}
     /// `Tokens`.
     fn list_tokens(&self);
     /// `TokenCreated`, then `Tokens`.
@@ -402,6 +438,9 @@ impl Backend for Gateway {
     fn marker(&self) -> Option<String> {
         Gateway::marker(self)
     }
+    fn signed_in_as(&self) -> Option<String> {
+        Gateway::signed_in_as(self)
+    }
     fn account_credential(&self) -> Option<AccountCredential> {
         Gateway::account_credential(self)
     }
@@ -410,6 +449,9 @@ impl Backend for Gateway {
     }
     fn site_url(&self) -> String {
         Gateway::site_url(self)
+    }
+    fn core(&self) -> Option<nexus_protocol_client::Client> {
+        Gateway::core(self)
     }
     fn revoked(&self) -> Option<std::sync::Arc<crate::revoked::Latch>> {
         Some(Gateway::revoked(self))
@@ -423,8 +465,25 @@ impl Backend for Gateway {
     fn request(&self, verb: Verb, path: String, body: Option<Value>) -> Request {
         Box::pin(Gateway::request(self, verb, path, body))
     }
+    fn read_versioned(&self, path: String) -> VersionedRead {
+        let read = self.request_result(Verb::Get, path, None);
+        Box::pin(async move {
+            let reply = read.await;
+            reply.answer.map(|value| (value, reply.etag))
+        })
+    }
     fn write_keyed(&self, verb: Verb, path: String, body: Option<Value>, key: String) -> DetailedRequest {
         Box::pin(Gateway::write_keyed(self, verb, path, body, key))
+    }
+    fn write_matched(
+        &self,
+        verb: Verb,
+        path: String,
+        body: Option<Value>,
+        key: String,
+        if_match: String,
+    ) -> DetailedRequest {
+        Box::pin(Gateway::write_matched(self, verb, path, body, key, if_match))
     }
     fn start_budget_snapshot(&self) -> Request {
         Box::pin(Gateway::start_budget_snapshot(self))
@@ -612,6 +671,12 @@ impl Backend for Gateway {
     }
     fn set_month_report(&self, on: bool) {
         Gateway::set_month_report(self, on)
+    }
+    fn load_colour_theme(&self) {
+        Gateway::load_colour_theme(self)
+    }
+    fn set_colour_theme(&self, choice: serde_json::Value) {
+        Gateway::set_colour_theme(self, choice)
     }
     fn list_tokens(&self) {
         Gateway::list_tokens(self)

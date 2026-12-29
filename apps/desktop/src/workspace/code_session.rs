@@ -34,15 +34,18 @@ pub(super) struct CodeSessionState {
     pub(super) pull_hover: super::pull_hover::PullHover,
     /// Which device controlled the open session lately, beside its title (`controlled_from.rs`).
     pub(super) controlled_from: controlled_from::ControlledFromState,
-    /// The sub-agent line under each session's transcript, by session id: open or closed, Stop all asking, the row
-    /// the keys rest on (`agents_tool/crew_waiting.rs`). A line that leaves drops its entry.
-    pub(super) crew_lines: HashMap<String, super::agents_tool::CrewLine>,
+    /// The session this window started last, until the list has it: the open list was read before it was made.
+    pub(super) just_started: Option<String>,
     /// The open session's voice call (`session_voice.rs`).
     pub(super) voice: super::session_voice::SessionVoice,
     /// Gateway's sessions, which file children under their parents on any machine (`code/cloud_children.rs`).
     pub(super) gateway_tree: crate::code::cloud_children::GatewayTree,
+    /// The open cloud session while its machine is not read, from its row on the server ([`Workspace::code_session`]).
+    pub(super) told: Option<crate::code::CodeSession>,
     /// The Stops pressed on sessions that run on a server or a cloud machine, until each turn ends (`code_stop.rs`).
     pub(super) stops: nexus_desktop_core::agent_children::Stops,
+    /// A Code send pressed before its session or service was ready, held until it is (`held_send.rs`).
+    pub(super) held_send: super::held_send::HeldSend,
     /// Each session's or project's commands in tests, in place of the runner (`runs.rs`).
     #[cfg(test)]
     pub(super) run_fixtures: HashMap<String, super::runs::Runs>,
@@ -68,10 +71,12 @@ impl CodeSessionState {
             title_fit: Default::default(),
             pull_hover: Default::default(),
             controlled_from: Default::default(),
-            crew_lines: HashMap::new(),
+            just_started: None,
             voice: Default::default(),
             gateway_tree: Default::default(),
+            told: None,
             stops: Default::default(),
+            held_send: Default::default(),
             #[cfg(test)]
             run_fixtures: HashMap::new(),
         }

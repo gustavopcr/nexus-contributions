@@ -39,7 +39,10 @@ mod record;
 // Rich Markdown in a web view (`crates/nexus-desktop-rich-text`), at its old `crate::rich_text` path.
 pub(crate) use nexus_desktop_rich_text as rich_text;
 mod selection;
+pub(crate) use nexus_desktop_sessions::outgoing;
 pub(crate) use nexus_desktop_sessions::service;
+pub(crate) use nexus_desktop_sessions::session_key;
+pub(crate) use nexus_desktop_sessions::session_model;
 // Setup lines (`crates/nexus-desktop-setup`), at their old `crate::setup` path.
 pub(crate) use nexus_desktop_setup as setup;
 // The side pane tools: Changes, Files, Terminal and Browser (`crates/nexus-desktop-side`).
@@ -100,7 +103,7 @@ macro_rules! shortcut {
     };
 }
 
-/// Back and forward in the history: the keys `BACK_HINT` and `FORWARD_HINT` show (`workspace/mod.rs`).
+/// Back and forward in the history (`workspace/mod.rs`).
 const GO_BACK: &str = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
 const GO_FORWARD: &str = if cfg!(target_os = "macos") {
     "cmd-]"
@@ -130,6 +133,156 @@ fn key_bindings_with(canon: bool) -> Vec<KeyBinding> {
         // In an edited file in Files, save it instead (`side/file_view.rs`): the deeper context wins.
         KeyBinding::new(shortcut!("s"), side::file_view::SaveFile, Some("FileView")),
         KeyBinding::new("alt-shift-f", side::file_view::FormatDocument, Some("FileView")),
+        // On a PDF page with focus (`side/file_view.rs`): copy its selected text (with its citation, before the
+        // session's Copy branch), turn its pages, zoom it instead of the app's text size (`zoom.rs`), and go back and
+        // forward over its jumps before the window's history.
+        KeyBinding::new(shortcut!("c"), side::file_view::CopyPdfText, Some("PdfPage")),
+        KeyBinding::new(shortcut!("shift-c"), side::file_view::CopyPdfCitation, Some("PdfPage")),
+        KeyBinding::new("left", side::file_view::PdfPreviousPage, Some("PdfPage")),
+        KeyBinding::new("right", side::file_view::PdfNextPage, Some("PdfPage")),
+        KeyBinding::new(shortcut!("="), side::file_view::PdfZoomIn, Some("PdfPage")),
+        KeyBinding::new(shortcut!("+"), side::file_view::PdfZoomIn, Some("PdfPage")),
+        KeyBinding::new(shortcut!("shift-="), side::file_view::PdfZoomIn, Some("PdfPage")),
+        KeyBinding::new(shortcut!("-"), side::file_view::PdfZoomOut, Some("PdfPage")),
+        KeyBinding::new(shortcut!("0"), side::file_view::PdfActualSize, Some("PdfPage")),
+        // The next and previous note in page order (plain brackets: ⌘[ and ⌘] stay Back and Forward), never while
+        // typing a note's words (`NOTE_KEYS_CONTEXT`, as every plain key on the page).
+        KeyBinding::new("]", side::file_view::NextNote, Some(side::file_view::NOTE_KEYS_CONTEXT)),
+        KeyBinding::new(
+            "[",
+            side::file_view::PreviousNote,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(GO_BACK, side::file_view::PdfBack, Some("PdfPage")),
+        KeyBinding::new(GO_FORWARD, side::file_view::PdfForward, Some("PdfPage")),
+        // Its contents open and close from the page and from the contents' own filter.
+        KeyBinding::new(
+            side::file_view::CONTENTS_KEYS,
+            side::file_view::TogglePdfContents,
+            Some("PdfPage"),
+        ),
+        KeyBinding::new(
+            side::file_view::CONTENTS_KEYS,
+            side::file_view::TogglePdfContents,
+            Some("PdfContents"),
+        ),
+        // Its Notes list, the contents' second tab, the same way.
+        KeyBinding::new(
+            side::file_view::NOTES_KEYS,
+            side::file_view::TogglePdfNotes,
+            Some("PdfPage"),
+        ),
+        KeyBinding::new(
+            side::file_view::NOTES_KEYS,
+            side::file_view::TogglePdfNotes,
+            Some("PdfContents"),
+        ),
+        // Find in it, and its next and previous match, from the page and from the find bar's field, before the
+        // session's find.
+        KeyBinding::new(shortcut!("f"), side::file_view::FindInPdf, Some("PdfPage")),
+        KeyBinding::new(shortcut!("f"), side::file_view::FindInPdf, Some("PdfFind")),
+        KeyBinding::new(shortcut!("g"), side::file_view::FindNextInPdf, Some("PdfPage")),
+        KeyBinding::new(shortcut!("g"), side::file_view::FindNextInPdf, Some("PdfFind")),
+        KeyBinding::new(
+            shortcut!("shift-g"),
+            side::file_view::FindPreviousInPdf,
+            Some("PdfPage"),
+        ),
+        KeyBinding::new(
+            shortcut!("shift-g"),
+            side::file_view::FindPreviousInPdf,
+            Some("PdfFind"),
+        ),
+        // Ask the agent about the selection (`workspace/side_chat/pdf_ask.rs`), from the page, never while typing a
+        // note's words.
+        KeyBinding::new(
+            side::file_view::ASK_AGENT_KEYS,
+            side::file_view::AskPdfAgent,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        // Focus reading, from the page: the window takes it, as only it can hide its sidebar and the Workbench's tabs
+        // (`workspace/side_pane/focus_reading.rs`).
+        KeyBinding::new(
+            side::file_view::FOCUS_READING_KEYS,
+            side::file_view::ToggleFocusReading,
+            Some("PdfPage"),
+        ),
+        // Its notes, from the page but never from a card's words being typed (every plain key on the page takes this
+        // context): N takes the Note tool, Enter types in the note selected, ⌫ or Delete deletes it.
+        KeyBinding::new(
+            side::file_view::NOTE_TOOL_KEYS,
+            side::file_view::PdfNoteTool,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            "enter",
+            side::file_view::EditPdfNote,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            "backspace",
+            side::file_view::DeletePdfNote,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            "delete",
+            side::file_view::DeletePdfNote,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        // The Pen and the Eraser (toggles), and taking back the last stroke drawn or rubbed out, on the page; never
+        // while a card's words are being typed, where the letters are words and ⌘Z the editor's own.
+        KeyBinding::new(
+            side::file_view::PEN_KEYS,
+            side::file_view::PdfPenTool,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::ERASER_KEYS,
+            side::file_view::PdfEraserTool,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::UNDO_INK_KEYS,
+            side::file_view::UndoPdfInk,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        // Highlight the selection in one of the five note colours (1 to 5) or the last one used (H), from the page but
+        // never while typing a note's words on it (`NOTE_KEYS_CONTEXT`).
+        KeyBinding::new(
+            side::file_view::HUE_KEYS[0],
+            side::file_view::HighlightPdfApricot,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::HUE_KEYS[1],
+            side::file_view::HighlightPdfIce,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::HUE_KEYS[2],
+            side::file_view::HighlightPdfMint,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::HUE_KEYS[3],
+            side::file_view::HighlightPdfIris,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::HUE_KEYS[4],
+            side::file_view::HighlightPdfOrchid,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::LAST_HUE_KEYS,
+            side::file_view::HighlightPdf,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
+        KeyBinding::new(
+            side::file_view::LIFT_KEYS,
+            side::file_view::LiftPdfNote,
+            Some(side::file_view::NOTE_KEYS_CONTEXT),
+        ),
         KeyBinding::new("f12", gpui_kit::component::input::GoToDefinition, Some("FileView")),
         KeyBinding::new(
             "ctrl-space",
@@ -207,8 +360,9 @@ fn main() {
     measure::start();
     // Log lines on stderr at `NEXUS_LOG`'s level (`services/logging.rs`), in every process this binary runs.
     logging::install();
-    // The interface keeps its choices (zoom, theme, language, ...) in this app's settings files (`ui/saved.rs`).
-    services::ui_saved::install();
+    // The interface runs on a computer (`ui/platform.rs`): every capability, and its choices (zoom, theme, language,
+    // ...) in this app's settings files (`ui/saved.rs`).
+    services::ui_platform::install();
     // Code sessions reach the app's windows and plans through hooks, set before the service path below runs.
     code_run::app_hooks::install(
         windows::agent::run,
@@ -242,6 +396,10 @@ fn main() {
     // Before anything prints: a print to a stderr whose reader is gone panics the app (`services/stdio.rs`).
     #[cfg(unix)]
     stdio::guard();
+    // The app's own process keeps its log lines in a file too: a GUI build's stderr goes nowhere (`services/logging.rs`).
+    if let Some(dir) = services::paths::own_data_dir() {
+        logging::to_file(&dir.join("logs"));
+    }
     // First in the app's own process: the version the core reports, and a panic anywhere after is kept for the next
     // start's crash prompt (`crash.rs`).
     crash::install();
@@ -321,6 +479,10 @@ fn main() {
         ui_thread::mark();
         log::debug!("start: GPUI runs (+{} ms)", logging::since_start_ms());
         gpui_kit::init(cx);
+        // Tooltips wait about a second, then hand off to the next control at once (`ui/tooltip.rs`).
+        ui::tooltip::install(cx);
+        // A sign-in's page opens through the system's opener, which says whether a browser came up (`external_link.rs`).
+        cx.set_global(external_link::Opener::system());
         local_providers_opt_in::start(cx);
         pages::local_providers::start(cx);
         side::file_view::init_highlighting();
@@ -374,6 +536,8 @@ fn main() {
         chat_width::start(cx);
         // "Show replies" (Settings › Appearance), read once.
         workspace::start_show_replies(cx);
+        // "Mark a found setting" (Settings › Appearance), read once.
+        workspace::start_found_mark(cx);
         // The UI-thread stall log, in debug builds or with NEXUS_UI_WATCHDOG=1 (`services/watchdog.rs`).
         watchdog::start(cx);
         // Started by the login item, or menu-bar only: just the tray item, the window when asked for. With no tray,
@@ -396,10 +560,15 @@ fn main() {
         // The global shortcuts and the login item (`prefs.rs`).
         prefs::start(cx, shortcut_pressed);
         keep_awake::start(cx, || machines::get().holds());
-        // Sign-out revokes this computer's notification device first, while the token still works.
-        gateway::set_before_sign_out(|url, client| Box::pin(path_notices::sign_out(url, client)));
+        // Sign-out revokes this computer's notification device and withdraws its Remote control yes first, while the
+        // token still works.
+        gateway::set_before_sign_out(|url, client| Box::pin(windows::sign_out::before(url, client)));
+        // Once sign-out dropped the token, before any sign-in can come: the project memory cleanup is pending (#2083).
+        gateway::set_signed_out(services::project_memory::linked::mark_sign_out);
         // The OS will-sleep notice: the device link says goodbye to its phones.
         services::will_sleep::start();
+        // Whether the person is at this computer, so Gateway holds their phone pushes (`services/phone_presence.rs`).
+        services::phone_presence::start(gateway::current_client, cx);
         #[cfg(target_os = "macos")]
         if menu_bar_only {
             // No Dock icon and no app menu, as `LSUIElement` gives an app.
@@ -631,6 +800,371 @@ mod tests {
                 "{keys} runs {}",
                 found.action().name()
             );
+        }
+    }
+
+    /// On a PDF page Back and Forward go over its jumps first; the window's history comes next, for when there are none.
+    #[test]
+    fn back_and_forward_keys_on_a_pdf_page_go_over_its_jumps_then_the_window() {
+        let keymap = Keymap::new(key_bindings());
+        let stack = ["Workspace", "FileView", "PdfPage"].map(|context| KeyContext::parse(context).unwrap());
+        for (keys, first, then) in [
+            (
+                GO_BACK,
+                &side::file_view::PdfBack as &dyn Action,
+                &GoBack as &dyn Action,
+            ),
+            (GO_FORWARD, &side::file_view::PdfForward, &GoForward),
+        ] {
+            let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack);
+            let actions: Vec<_> = bindings.iter().map(|binding| binding.action()).collect();
+            assert!(actions.first().is_some_and(|action| action.partial_eq(first)), "{keys}");
+            assert!(actions.get(1).is_some_and(|action| action.partial_eq(then)), "{keys}");
+        }
+    }
+
+    /// On a PDF page ⇧⌘C copies the selection with its citation; elsewhere it stays the session's Copy branch.
+    #[test]
+    fn copy_with_citation_on_a_pdf_page_comes_before_copy_branch() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let keys = shortcut!("shift-c");
+        let stroke = [Keystroke::parse(keys).unwrap()];
+        let stack = ["Workspace", "FileView", "PdfPage"].map(|context| KeyContext::parse(context).unwrap());
+        let (bindings, _) = keymap.bindings_for_input(&stroke, &stack);
+        let actions: Vec<_> = bindings.iter().map(|binding| binding.action()).collect();
+        assert!(
+            actions
+                .first()
+                .is_some_and(|action| action.partial_eq(&side::file_view::CopyPdfCitation)),
+            "{keys} runs {:?}",
+            actions.iter().map(|action| action.name()).collect::<Vec<_>>()
+        );
+        let (outside, _) = keymap.bindings_for_input(&stroke, &stack[..2]);
+        assert!(
+            outside
+                .first()
+                .is_some_and(|binding| !binding.action().partial_eq(&side::file_view::CopyPdfCitation)),
+            "outside a PDF page {keys} is not the PDF's"
+        );
+    }
+
+    /// ⌥⌘3 (Ctrl+Shift+3 off a Mac) opens and closes a PDF's contents from its page and from the contents' filter, a
+    /// text box inside them; outside a PDF the keys stay whatever they were.
+    #[test]
+    fn the_contents_key_toggles_a_pdfs_contents_from_its_page_and_its_filter() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let stroke = [Keystroke::parse(side::file_view::CONTENTS_KEYS).unwrap()];
+        for stack in [
+            &["Workspace", "FileView", "PdfPage"][..],
+            &["Workspace", "FileView", "PdfContents", "Input"],
+        ] {
+            let stack: Vec<KeyContext> = stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, pending) = keymap.bindings_for_input(&stroke, &stack);
+            assert!(!pending, "{stack:?}");
+            assert!(
+                bindings
+                    .first()
+                    .is_some_and(|binding| binding.action().partial_eq(&side::file_view::TogglePdfContents)),
+                "{stack:?} runs {:?}",
+                bindings
+                    .iter()
+                    .map(|binding| binding.action().name())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let outside = ["Workspace", "FileView"].map(|context| KeyContext::parse(context).unwrap());
+        let (bindings, _) = keymap.bindings_for_input(&stroke, &outside);
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| !binding.action().partial_eq(&side::file_view::TogglePdfContents))
+        );
+    }
+
+    /// ] and [ go to a PDF's next and previous note from its page, but type themselves while a note's words are typed
+    /// (the note card's editor, `PdfNoteEditor`).
+    #[test]
+    fn the_bracket_keys_go_through_the_notes_from_the_page_but_not_while_typing_a_note() {
+        let keymap = Keymap::new(key_bindings());
+        let keys: [(&str, &dyn Action); 2] = [("]", &side::file_view::NextNote), ("[", &side::file_view::PreviousNote)];
+        let runs = |keys: &'static str, action: &dyn Action, stack: &[&str]| {
+            let stack: Vec<KeyContext> = stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack);
+            bindings.iter().any(|binding| binding.action().partial_eq(action))
+        };
+        for (keys, action) in keys {
+            assert!(
+                runs(keys, action, &["Workspace", "FileView", "PdfPage"]),
+                "{keys} on the page"
+            );
+            assert!(
+                !runs(keys, action, &["Workspace", "FileView", "PdfPage", "PdfNoteEditor"]),
+                "{keys} typing a note"
+            );
+            assert!(
+                !runs(
+                    keys,
+                    action,
+                    &["Workspace", "FileView", "PdfPage", "PdfNoteEditor", "Input"]
+                ),
+                "{keys} in a note's text box"
+            );
+        }
+    }
+
+    /// ⌥⌘4 (Ctrl+Shift+4 off a Mac) opens a PDF's Notes list from its page and from the sidebar's filter or a row; outside
+    /// a PDF the keys stay whatever they were.
+    #[test]
+    fn the_notes_key_opens_a_pdfs_notes_list_from_its_page_and_its_sidebar() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let stroke = [Keystroke::parse(side::file_view::NOTES_KEYS).unwrap()];
+        for stack in [
+            &["Workspace", "FileView", "PdfPage"][..],
+            &["Workspace", "FileView", "PdfContents", "Input"],
+            &["Workspace", "FileView", "PdfContents"],
+        ] {
+            let stack: Vec<KeyContext> = stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect();
+            let (bindings, pending) = keymap.bindings_for_input(&stroke, &stack);
+            assert!(!pending, "{stack:?}");
+            assert!(
+                bindings
+                    .first()
+                    .is_some_and(|binding| binding.action().partial_eq(&side::file_view::TogglePdfNotes)),
+                "{stack:?}"
+            );
+        }
+        let outside = ["Workspace", "FileView"].map(|context| KeyContext::parse(context).unwrap());
+        let (bindings, _) = keymap.bindings_for_input(&stroke, &outside);
+        assert!(
+            bindings
+                .iter()
+                .all(|binding| !binding.action().partial_eq(&side::file_view::TogglePdfNotes))
+        );
+    }
+
+    /// ⌘F finds in a PDF, and ⌘G and ⇧⌘G go to its next and previous match (Ctrl off a Mac), from its page and from the
+    /// find bar's field, before the session's own find; outside a PDF the keys stay the session's.
+    #[test]
+    fn the_find_keys_find_in_a_pdf_from_its_page_and_its_find_bar_before_the_sessions_find() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let keys: [(&str, &dyn Action); 3] = [
+            (shortcut!("f"), &side::file_view::FindInPdf),
+            (shortcut!("g"), &side::file_view::FindNextInPdf),
+            (shortcut!("shift-g"), &side::file_view::FindPreviousInPdf),
+        ];
+        for (keys, action) in keys {
+            let stroke = [Keystroke::parse(keys).unwrap()];
+            for stack in [
+                &["Workspace", "FileView", "PdfPage"][..],
+                &["Workspace", "FileView", "PdfFind", "Input"],
+            ] {
+                let stack: Vec<KeyContext> = stack
+                    .iter()
+                    .map(|context| KeyContext::parse(context).unwrap())
+                    .collect();
+                let (bindings, pending) = keymap.bindings_for_input(&stroke, &stack);
+                assert!(!pending, "{keys} in {stack:?}");
+                assert!(
+                    bindings
+                        .first()
+                        .is_some_and(|binding| binding.action().partial_eq(action)),
+                    "{keys} in {stack:?} runs {:?}",
+                    bindings
+                        .iter()
+                        .map(|binding| binding.action().name())
+                        .collect::<Vec<_>>()
+                );
+            }
+            let outside = ["Workspace", "FileView"].map(|context| KeyContext::parse(context).unwrap());
+            let (bindings, _) = keymap.bindings_for_input(&stroke, &outside);
+            assert!(
+                bindings.iter().all(|binding| !binding.action().partial_eq(action)),
+                "outside a PDF {keys} is not the PDF's"
+            );
+        }
+    }
+
+    /// P and E take up the Pen and the Eraser and ⌘Z takes ink back on a PDF's page; typing into a note card, the
+    /// letters are words and ⌘Z the editor's own; outside a PDF none of them is the PDF's.
+    #[test]
+    fn the_ink_keys_work_on_a_pdfs_page_but_not_while_a_note_card_is_typed_in() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let stack = |contexts: &[&str]| -> Vec<KeyContext> {
+            contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect()
+        };
+        let keys: [(&str, &dyn Action); 3] = [
+            (side::file_view::PEN_KEYS, &side::file_view::PdfPenTool),
+            (side::file_view::ERASER_KEYS, &side::file_view::PdfEraserTool),
+            (side::file_view::UNDO_INK_KEYS, &side::file_view::UndoPdfInk),
+        ];
+        for (keys, action) in keys {
+            let stroke = [Keystroke::parse(keys).unwrap()];
+            let runs = |contexts: &[&str]| {
+                let (bindings, _) = keymap.bindings_for_input(&stroke, &stack(contexts));
+                bindings.iter().any(|binding| binding.action().partial_eq(action))
+            };
+            assert!(runs(&["Workspace", "FileView", "PdfPage"]), "{keys} on the page");
+            assert!(
+                !runs(&["Workspace", "FileView", "PdfPage", "PdfNoteEditor"]),
+                "{keys} typing into a card"
+            );
+            assert!(
+                !runs(&["Workspace", "FileView", "PdfPage", "PdfNoteEditor", "Input"]),
+                "{keys} in a card's text box"
+            );
+            assert!(!runs(&["Workspace", "FileView"]), "{keys} outside a PDF");
+        }
+    }
+
+    /// ⌥⌘A (Ctrl+Alt+A off a Mac) asks the agent about a PDF page's selection and nothing else takes the key there; it
+    /// is not the page's while a note card is typed in, and outside a PDF it is not its.
+    #[test]
+    fn the_ask_key_works_on_a_pdfs_page_but_not_while_a_note_card_is_typed_in() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let stroke = [Keystroke::parse(side::file_view::ASK_AGENT_KEYS).unwrap()];
+        let stack = |contexts: &[&str]| -> Vec<KeyContext> {
+            contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect()
+        };
+        let first = |contexts: &[&str]| {
+            let (bindings, pending) = keymap.bindings_for_input(&stroke, &stack(contexts));
+            assert!(!pending, "{contexts:?} waits for more keys");
+            bindings
+                .first()
+                .is_some_and(|binding| binding.action().partial_eq(&side::file_view::AskPdfAgent))
+        };
+        assert!(first(&["Workspace", "FileView", "PdfPage"]), "on the page");
+        assert!(
+            !first(&["Workspace", "FileView", "PdfPage", "PdfNoteEditor"]),
+            "typing into a card"
+        );
+        assert!(
+            !first(&["Workspace", "FileView", "PdfPage", "PdfNoteEditor", "Input"]),
+            "in a card's text box"
+        );
+        assert!(!first(&["Workspace", "FileView"]), "outside a PDF");
+        assert!(!first(&["Workspace"]), "outside the Files tool");
+    }
+
+    /// 1 to 5 and H highlight a PDF page's selection, from its page; typing a note's words on the page and
+    /// outside a PDF they are plain keys.
+    #[test]
+    fn the_colour_keys_highlight_from_a_pdfs_page_but_type_in_a_field_on_it() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let context = |stack: &[&str]| -> Vec<KeyContext> {
+            stack
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect()
+        };
+        let page = context(&["Workspace", "FileView", "PdfPage"]);
+        let field = context(&["Workspace", "FileView", "PdfPage", "PdfNoteEditor", "Input"]);
+        let keys: [(&str, &dyn Action); 6] = [
+            (side::file_view::HUE_KEYS[0], &side::file_view::HighlightPdfApricot),
+            (side::file_view::HUE_KEYS[1], &side::file_view::HighlightPdfIce),
+            (side::file_view::HUE_KEYS[2], &side::file_view::HighlightPdfMint),
+            (side::file_view::HUE_KEYS[3], &side::file_view::HighlightPdfIris),
+            (side::file_view::HUE_KEYS[4], &side::file_view::HighlightPdfOrchid),
+            (side::file_view::LAST_HUE_KEYS, &side::file_view::HighlightPdf),
+        ];
+        for (keys, action) in keys {
+            let runs = |stack: &[KeyContext]| {
+                let (bindings, pending) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], stack);
+                assert!(!pending, "{keys} waits for more keys");
+                bindings.iter().any(|binding| binding.action().partial_eq(action))
+            };
+            assert!(runs(&page), "{keys} on the page");
+            assert!(!runs(&field), "{keys} in a field on the page");
+            assert!(!runs(&page[..2]), "{keys} outside a PDF");
+        }
+    }
+
+    /// ⌥⌘F (Ctrl+Alt+F off a Mac) turns focus reading on and off from a PDF's page; outside a PDF the keys are not
+    /// its. It leaves ⇧⌘F to the sidebar's filter and ⌃⌘F to the system's full screen.
+    #[test]
+    fn the_focus_reading_key_toggles_it_from_a_pdfs_page_and_takes_no_other_key() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let page = ["Workspace", "FileView", "PdfPage"].map(|context| KeyContext::parse(context).unwrap());
+        let runs = |keys: &'static str, stack: &[KeyContext]| {
+            let (bindings, pending) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], stack);
+            assert!(!pending, "{keys} waits for more keys");
+            bindings
+                .first()
+                .is_some_and(|binding| binding.action().partial_eq(&side::file_view::ToggleFocusReading))
+        };
+        assert_eq!(
+            side::file_view::FOCUS_READING_KEYS,
+            if cfg!(target_os = "macos") {
+                "alt-cmd-f"
+            } else {
+                "ctrl-alt-f"
+            }
+        );
+        assert!(runs(side::file_view::FOCUS_READING_KEYS, &page));
+        assert!(!runs(side::file_view::FOCUS_READING_KEYS, &page[..2]), "outside a PDF");
+        for other in [shortcut!("shift-f"), "ctrl-cmd-f", shortcut!("f")] {
+            assert!(!runs(other, &page), "{other} stays what it was");
+        }
+    }
+
+    /// N, Enter, ⌫, Delete and L are a PDF's note keys on its page; while a card's words are typed (its editor, a text
+    /// field inside the page, has the keys) they are the card's, and outside a PDF they are not the notes'.
+    #[test]
+    fn the_note_keys_work_on_a_pdf_page_but_never_while_a_cards_words_are_typed() {
+        let session_keys = workspace::key_bindings::bindings(&nexus_desktop_core::key_bindings::Bindings::new());
+        let keymap = Keymap::new(key_bindings().into_iter().chain(session_keys).collect());
+        let stack = |contexts: &[&str]| -> Vec<KeyContext> {
+            contexts
+                .iter()
+                .map(|context| KeyContext::parse(context).unwrap())
+                .collect()
+        };
+        let page = stack(&["Workspace", "FileView", "PdfPage"]);
+        let typing = stack(&[
+            "Workspace",
+            "FileView",
+            "PdfPage",
+            side::file_view::NOTE_EDITOR_CONTEXT,
+            "Input",
+        ]);
+        let keys: [(&str, &dyn Action); 5] = [
+            (side::file_view::NOTE_TOOL_KEYS, &side::file_view::PdfNoteTool),
+            ("enter", &side::file_view::EditPdfNote),
+            ("backspace", &side::file_view::DeletePdfNote),
+            ("delete", &side::file_view::DeletePdfNote),
+            (side::file_view::LIFT_KEYS, &side::file_view::LiftPdfNote),
+        ];
+        for (keys, action) in keys {
+            let stroke = [Keystroke::parse(keys).unwrap()];
+            let runs = |stack: &[KeyContext]| {
+                let (bindings, _) = keymap.bindings_for_input(&stroke, stack);
+                bindings.iter().any(|binding| binding.action().partial_eq(action))
+            };
+            assert!(runs(&page), "{keys} on the page");
+            assert!(!runs(&typing), "{keys} while a card is typed in");
+            assert!(!runs(&page[..2]), "{keys} outside a PDF");
         }
     }
 

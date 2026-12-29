@@ -38,6 +38,7 @@ static OPENCODE: AgentEntry = AgentEntry {
         configured_provider: Some("OpenCode provider"),
         gateway: None,
         accepts_subscription_usage: true,
+        estimates_call_cost: true,
         plan_overrides: &[],
     },
     // https://opencode.ai/docs/config/
@@ -50,7 +51,7 @@ static OPENCODE: AgentEntry = AgentEntry {
     session: Session {
         permission_settings: None,
         platforms: &[Platform::MacOs, Platform::Linux],
-        cli_launcher: false,
+        cli_launcher: true,
         legacy_access: false,
         resume: "--session {id}",
         example: "run \"hello\"",

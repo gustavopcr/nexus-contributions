@@ -13,8 +13,6 @@ mod facts;
 mod session_fold;
 
 mod crew_status;
-mod crew_waiting;
-pub(super) use crew_waiting::CrewLine;
 
 mod commands;
 mod loading;
@@ -77,6 +75,8 @@ pub(super) struct AgentsTool {
     next: Instant,
     /// When the last read ended: a shorter wait than the one it set (the tab opened, an agent works) counts from here.
     read_at: Option<Instant>,
+    /// What the session's row said at the last read: another word there makes the next read due at once.
+    row: Option<RowWork>,
     error: Option<String>,
     action_error: Option<String>,
     output: Option<String>,
@@ -138,6 +138,7 @@ impl AgentsTool {
             busy: false,
             next: Instant::now(),
             read_at: None,
+            row: None,
             error: None,
             action_error: None,
             output: None,
@@ -193,14 +194,36 @@ fn status(node: &AgentNode) -> &'static str {
     }
 }
 
+/// What a session's row says of its work: pushed at once, while the crew is read from the log every few seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowWork {
+    /// The agent's process runs.
+    live: bool,
+    /// How many things run past the turn.
+    background: usize,
+}
+
+impl RowWork {
+    fn of(session: &crate::code::CodeSession) -> Self {
+        Self {
+            live: session.live,
+            background: session.background_total,
+        }
+    }
+}
+
 impl AgentsTool {
-    /// Whether the next read is due: its time came, or `every` passed since the last read.
-    fn due(&self, every: Duration) -> bool {
+    /// Whether the next read is due: its time came, `every` passed since the last read, or the session's `row` says
+    /// that work started or ended.
+    fn due(&self, every: Duration, row: Option<RowWork>) -> bool {
         let now = Instant::now();
-        self.next <= now || self.read_at.is_some_and(|at| at + every <= now)
+        self.next <= now
+            || self
+                .read_at
+                .is_some_and(|at| at + every <= now || (row.is_some() && row != self.row))
     }
 
-    fn refresh_live(&mut self, cx: &mut App) {
+    fn refresh_live(&mut self, store: &crate::stream::DraftStore, cx: &mut App) {
         let text = self
             .selected
             .as_deref()
@@ -208,6 +231,7 @@ impl AgentsTool {
             .filter(|node| node.kind != AgentKind::Lead)
             .and_then(|node| {
                 crate::stream::agent_texts(
+                    store,
                     &self.id,
                     node.call_id.iter().chain(node.task_id.iter()).map(String::as_str),
                 )
@@ -291,12 +315,14 @@ impl Workspace {
         let every = crew_poll(self.side.showing(super::side_pane::Tool::Agents), live);
         let id = view.id.clone();
         let provider = self.code_session().map_or(SessionAgent::Claude, |s| s.agent);
+        let row = self.code_session().map(RowWork::of);
         if self.side.agents.as_ref().is_none_or(|a| a.id != id) {
             self.side.agents = Some(AgentsTool::new(id.clone(), provider, cx));
         }
-        self.side.agents.as_mut().unwrap().refresh_live(cx);
+        let store = crate::stream::DraftStore::from_machine(self.machine_source.machine_of(&id));
+        self.side.agents.as_mut().unwrap().refresh_live(&store, cx);
         let state = self.side.agents.as_ref().unwrap();
-        if state.loading || !state.due(every) {
+        if state.loading || !state.due(every, row) {
             return;
         }
         let runs = self.runs(&id);
@@ -305,7 +331,8 @@ impl Workspace {
         let reads = runs.as_ref().map(|runs| {
             (
                 runs.call("wb_thread_events", json!({"threadId": id, "afterSeq": after})),
-                runs.call("wb_overview", json!({})),
+                // Not `wb_overview`: that one waits until every agent has listed its models.
+                runs.call("wb_threads", json!({})),
             )
         });
         // A waiting subsession's own log, from where it was read up to: what its card answers in place.
@@ -325,6 +352,7 @@ impl Workspace {
             .unwrap_or_default();
         let state = self.side.agents.as_mut().unwrap();
         state.loading = true;
+        state.row = row;
         let old = state.events.clone();
         let mut compaction = state.compaction.clone();
         let folds = state.folds.clone();
@@ -345,18 +373,18 @@ impl Workspace {
             });
         let request_id = id.clone();
         let outside = self.outside_children(&id);
+        let sign_in = self.gateway.signed_in_as();
         let read = cx.background_spawn(async move {
             let read = async {
-                let (new, summaries) = if let Some((events, overview)) = reads {
+                let (new, summaries) = if let Some((events, threads)) = reads {
                     let value = events.await.map_err(|_| "The event read was lost.".to_string())??;
                     let new: Vec<StoredEvent> = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                    let overview = overview.await.map_err(|_| "The session read was lost.".to_string())??;
-                    let summaries: Vec<ThreadSummary> =
-                        serde_json::from_value(overview["threads"].clone()).map_err(|e| e.to_string())?;
+                    let threads = threads.await.map_err(|_| "The session read was lost.".to_string())??;
+                    let summaries: Vec<ThreadSummary> = serde_json::from_value(threads).map_err(|e| e.to_string())?;
                     (new, summaries)
                 } else {
                     let store = crate::code::CodeStore::open(scope)?.ok_or("No session store on this computer.")?;
-                    store.reader().agent_tree_events(&request_id, after)?
+                    store.seen_by(sign_in).reader().agent_tree_events(&request_id, after)?
                 };
                 let summary = summaries.iter().find(|summary| summary.id == request_id).cloned();
                 compaction.push(&new);
@@ -464,7 +492,6 @@ impl Workspace {
                     }
                     Err(error) => state.error = Some(error),
                 }
-                this.sync_crew_line(cx);
                 // The selected row may be a sub-agent now (`sync_agent_focus`).
                 this.agent_focus_changed(cx);
                 cx.notify();
@@ -637,7 +664,8 @@ impl Workspace {
             state.generation += 1;
             state.next = Instant::now();
             state.refresh_detail(cx);
-            state.refresh_live(cx);
+            let store = crate::stream::DraftStore::from_machine(self.machine_source.machine_of(&state.id));
+            state.refresh_live(&store, cx);
         }
         self.agent_focus_changed(cx);
         if let Some((epoch, generation, selected)) = clock {
@@ -926,9 +954,6 @@ mod tests;
 mod navigation_tests;
 
 #[cfg(test)]
-mod crew_waiting_tests;
-
-#[cfg(test)]
 mod compact_tab_tests;
 
 #[cfg(test)]
@@ -936,3 +961,6 @@ mod overview_layout_tests;
 
 #[cfg(test)]
 mod overview_count_tests;
+
+#[cfg(test)]
+mod stopped_tests;

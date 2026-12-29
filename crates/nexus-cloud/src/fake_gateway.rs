@@ -22,17 +22,18 @@
 //!   [`FakeGateway::set_history_enabled`] is the organization's `cloudHistory` switch.
 //! - `/v1/sessions`: a start (`POST`, with a repository, a project or neither) makes the session and its machine, and
 //!   answers the session as Gateway does; `GET /v1/sessions/{id}` names the thread on its machine at the first read
-//!   ([`FakeGateway::thread`]), and `POST /v1/sessions/{id}/stop` stops it. A start with no `prompt`, or with a
-//!   project (the fake has none), is refused as Gateway refuses it.
+//!   ([`FakeGateway::thread`]) unless [`FakeGateway::hold_threads`] holds it, as Gateway does while it still waits for
+//!   the app, `POST /v1/sessions/{id}/stop` stops it, and `DELETE` deletes it with its machine. A start with no
+//!   `prompt`, or with a project (the fake has none), is refused as Gateway refuses it.
 //! - [`FakeGateway::host_online`] brings a machine's host online: the machine says `hostOnline`, and `GET …/{id}/connect`
 //!   upgrades to a host that takes every call ([`FakeGateway::host_calls`]). Before it, the machine has no
-//!   `hostOnline`, as a Gateway without the relay.
+//!   `hostOnline`, as a Gateway without the relay, or `hostOnline: false` after [`FakeGateway::host_offline`].
 //! - The connector routes: `GET /v1/connections` lists the person's connected accounts
 //!   ([`FakeGateway::set_connections`]), and `GET /v1/connections/github/repositories` pages their own repositories
 //!   ([`FakeGateway::set_own_repositories`]). Without a connection the route is 409 `github_connection_required`, as
 //!   a sign-in with none gets.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,10 +54,17 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+
+#[path = "fake_gateway_bot_conversation.rs"]
+mod bot_conversation;
+pub use bot_conversation::WORKER_SESSION;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::boat::Boat;
 use crate::{Error, Provider, Size, Spec, State};
+
+/// Where the app asks for the next bot run on the person's plan.
+const PLAN_CLAIM: &str = "/v1/bots/plan/claim";
 
 /// How the fake Gateway behaves.
 #[derive(Debug, Clone)]
@@ -119,6 +127,8 @@ struct Shared {
     history: Mutex<HashMap<(String, String), BTreeMap<i64, Value>>>,
     /// The organization's `cloudHistory`.
     history_off: AtomicBool,
+    /// A session read names no thread: Gateway still waits for the app ([`FakeGateway::hold_threads`]).
+    hold_threads: AtomicBool,
     /// The person's sessions, by Gateway's id (`cs_…`).
     sessions: Mutex<BTreeMap<String, SessionRecord>>,
     /// A start's idempotency key, and its session.
@@ -129,10 +139,18 @@ struct Shared {
     own_repos: Mutex<Vec<Vec<Value>>>,
     /// The machines whose host is online here.
     hosts_online: Mutex<HashSet<String>>,
+    /// The machines whose host is not online yet, as a Gateway with the relay says ([`FakeGateway::host_offline`]).
+    hosts_offline: Mutex<HashSet<String>>,
+    /// The machines a bot runs on, and their `managedBy` ([`FakeGateway::manage`]).
+    managed: Mutex<HashMap<String, String>>,
+    /// The plan bots' conversation sign-ins, once served ([`FakeGateway::serve_bot_conversations`]).
+    conversations: Mutex<Option<bot_conversation::Conversations>>,
     /// Each call a host took through `/connect`: the machine, the call and its arguments.
     host_calls: Mutex<Vec<(String, String, Value)>>,
     /// What a host answers to every call.
     host_answer: Mutex<Value>,
+    /// The bots whose runs wait for the person's plan, in order. None: a Gateway without the claim route.
+    plan_runs: Mutex<Option<VecDeque<String>>>,
 }
 
 /// One session the fake started: its machine, what it was started from, and its thread.
@@ -182,7 +200,10 @@ fn from_boat(error: &Error) -> (u16, Value) {
         Error::OverBudget => refusal(402, "budget_exceeded", &error.to_string()),
         Error::RateLimited { .. } => refusal(429, "rate_limited", &error.to_string()),
         Error::Api { status, code, message } => refusal(*status, code, message),
+        Error::AgentModel { .. } => refusal(400, crate::AGENT_MODEL_MISMATCH, &error.to_string()),
         Error::Unauthorized(_) => refusal(502, "provider_error", "The cloud provider refused Nexus's key."),
+        Error::LocalHost(cause) => refusal(502, "provider_error", cause.message()),
+        Error::StillStopping(_) => refusal(409, "machine_stopping", &error.to_string()),
         Error::Network(message) | Error::Other(message) => refusal(502, "provider_error", message),
     }
 }
@@ -208,22 +229,27 @@ impl FakeGateway {
             next: AtomicU64::new(1),
             history: Mutex::new(HashMap::new()),
             history_off: AtomicBool::new(false),
+            hold_threads: AtomicBool::new(false),
             sessions: Mutex::new(BTreeMap::new()),
             session_keys: Mutex::new(HashMap::new()),
             connections: Mutex::new(Vec::new()),
             own_repos: Mutex::new(Vec::new()),
             hosts_online: Mutex::new(HashSet::new()),
+            hosts_offline: Mutex::new(HashSet::new()),
+            managed: Mutex::new(HashMap::new()),
+            conversations: Mutex::new(None),
             host_calls: Mutex::new(Vec::new()),
             host_answer: Mutex::new(json!({})),
+            plan_runs: Mutex::new(None),
         });
         let serving = shared.clone();
-        let task = tokio::spawn(async move {
+        let task = nexus_task::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     continue;
                 };
                 let shared = serving.clone();
-                tokio::spawn(async move {
+                nexus_task::spawn(async move {
                     let service = service_fn(move |request| {
                         let shared = shared.clone();
                         async move {
@@ -264,6 +290,12 @@ impl FakeGateway {
         if let Ok(mut slot) = self.shared.refusal.lock() {
             *slot = refusal.map(|(status, code)| (status, code.to_string()));
         }
+    }
+
+    /// From now on a session read names no new thread, as Gateway while it still waits for the app; false names one
+    /// at the next read again.
+    pub fn hold_threads(&self, hold: bool) {
+        self.shared.hold_threads.store(hold, Ordering::SeqCst);
     }
 
     /// From now on the machine list says why no new machine can start (`cloud_not_enabled`); None says nothing.
@@ -354,10 +386,32 @@ impl FakeGateway {
             .and_then(|record| record.thread.clone())
     }
 
+    /// A bot runs on machine `id`: Gateway lists it with `managedBy: by`.
+    pub fn manage(&self, id: &str, by: &str) {
+        if let Ok(mut managed) = self.shared.managed.lock() {
+            managed.insert(id.to_string(), by.to_string());
+        }
+    }
+
     /// Machine `id`'s host is online: the machine says so, and `/connect` reaches it.
     pub fn host_online(&self, id: &str) {
         if let Ok(mut online) = self.shared.hosts_online.lock() {
             online.insert(id.to_string());
+        }
+    }
+
+    /// Machine `id`'s host is not online yet, and the machine says so (`hostOnline: false`) until
+    /// [`FakeGateway::host_online`].
+    pub fn host_offline(&self, id: &str) {
+        if let Ok(mut offline) = self.shared.hosts_offline.lock() {
+            offline.insert(id.to_string());
+        }
+    }
+
+    /// A run of each bot in `bots` waits for the person's plan (`POST /v1/bots/plan/claim`).
+    pub fn wait_for_plan(&self, bots: &[&str]) {
+        if let Ok(mut runs) = self.shared.plan_runs.lock() {
+            *runs = Some(bots.iter().map(|bot| bot.to_string()).collect());
         }
     }
 
@@ -421,7 +475,7 @@ fn connect(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Response<Ful
     let accept = derive_accept_key(header("sec-websocket-key").unwrap_or_default().as_bytes());
     let upgrade = hyper::upgrade::on(&mut request);
     let shared = shared.clone();
-    tokio::spawn(async move {
+    nexus_task::spawn(async move {
         let Ok(upgraded) = upgrade.await else { return };
         let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
         let mut greeted = false;
@@ -492,7 +546,10 @@ async fn handle(shared: &Shared, request: Request<Incoming>) -> Response<Full<By
     let machines = path.strip_prefix("/v1/cloud/machines");
     let sessions = path.strip_prefix("/v1/sessions");
     let connections = path.strip_prefix(nexus_client::connectors::CONNECTIONS);
-    let Some(route) = machines.or(sessions).or(connections) else {
+    let plan_claim = path.strip_prefix(PLAN_CLAIM);
+    // The conversation routes under `/v1/bots`, recorded as `/bots/…`.
+    let bots = path.strip_prefix("/v1/bots").filter(|_| plan_claim.is_none());
+    let Some(route) = machines.or(sessions).or(connections).or(plan_claim).or(bots) else {
         return reply(404, refusal(404, "not_found", "No such route.").1);
     };
     // A session's calls are recorded under `/sessions` and a connector's under `/connections`, so they are told
@@ -500,6 +557,8 @@ async fn handle(shared: &Shared, request: Request<Incoming>) -> Response<Full<By
     let recorded = match (sessions.is_some(), connections.is_some()) {
         (true, _) => format!("/sessions{route}"),
         (false, true) => format!("/connections{route}"),
+        _ if plan_claim.is_some() => "/bots/plan/claim".to_string(),
+        _ if bots.is_some() => format!("/bots{route}"),
         _ => route.to_string(),
     };
     if let Ok(mut calls) = shared.calls.lock() {
@@ -553,6 +612,8 @@ async fn handle(shared: &Shared, request: Request<Incoming>) -> Response<Full<By
     let segments: Vec<&str> = route.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     let (status, body) = match (method.as_str(), segments.as_slice()) {
         ("GET", [id, "history", thread, "events"]) => history_page(shared, id, thread, &query),
+        _ if plan_claim.is_some() => claim_plan_run(shared, &body).await,
+        _ if bots.is_some() => bot_conversation::call(shared, &method, &segments, &body).await,
         _ if sessions.is_some() => session_call(shared, &method, &segments, &body, idempotency_key).await,
         _ => route_call(shared, &method, &segments, body).await,
     };
@@ -665,6 +726,11 @@ async fn machine_json(shared: &Shared, id: &str) -> (u16, Value) {
         "queuedUntil": null, "stopReason": stop_reason });
     if shared.hosts_online.lock().is_ok_and(|online| online.contains(id)) {
         answer["hostOnline"] = json!(true);
+    } else if shared.hosts_offline.lock().is_ok_and(|offline| offline.contains(id)) {
+        answer["hostOnline"] = json!(false);
+    }
+    if let Some(by) = shared.managed.lock().ok().and_then(|managed| managed.get(id).cloned()) {
+        answer["managedBy"] = json!(by);
     }
     (200, answer)
 }
@@ -919,7 +985,32 @@ async fn make_machine(shared: &Shared, body: &Value) -> (u16, Value) {
     (if queued { 202 } else { 201 }, machine)
 }
 
-/// `/v1/sessions`: a start, a session read and a stop.
+/// `POST /v1/bots/plan/claim`: the next waiting run on a machine of its own, or 204.
+async fn claim_plan_run(shared: &Shared, body: &Value) -> (u16, Value) {
+    let can_pay = body["agents"].as_array().is_some_and(|agents| !agents.is_empty())
+        && body["usedUpUntilMs"].as_i64().is_none_or(|until| until <= now_ms());
+    let bot = match shared.plan_runs.lock().ok().as_deref_mut() {
+        Some(Some(runs)) if can_pay => runs.pop_front(),
+        Some(Some(_)) => None,
+        _ => return refusal(404, "not_found", "No such route."),
+    };
+    let Some(bot) = bot else {
+        return (204, Value::Null);
+    };
+    let n = shared.next.fetch_add(1, Ordering::SeqCst);
+    let session = format!("cs_{n:040x}");
+    let (status, machine) = make_machine(shared, &json!({ "sessionId": session, "title": null })).await;
+    if status != 201 && status != 202 {
+        return (status, machine);
+    }
+    let run = json!({ "id": format!("brun_{n}"), "botId": bot });
+    (
+        200,
+        json!({ "run": run, "sessionId": session, "machineId": machine["id"] }),
+    )
+}
+
+/// `/v1/sessions`: a start, a session read, a stop and a delete.
 async fn session_call(
     shared: &Shared,
     method: &str,
@@ -928,6 +1019,24 @@ async fn session_call(
     idempotency_key: Option<String>,
 ) -> (u16, Value) {
     match (method, segments) {
+        ("DELETE", [id]) => {
+            let Some(machine) = shared
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|sessions| sessions.get(*id).map(|record| record.machine.clone()))
+            else {
+                return refusal(404, "not_found", "No such session.");
+            };
+            let (status, answer) = route_call(shared, "DELETE", &[machine.as_str()], Value::Null).await;
+            if status != 200 && status != 404 {
+                return (status, answer);
+            }
+            if let Ok(mut sessions) = shared.sessions.lock() {
+                sessions.remove(*id);
+            }
+            (200, json!({ "id": id, "deleted": true }))
+        }
         ("POST", []) => session_create(shared, body, idempotency_key).await,
         ("GET", [id]) => session_json(shared, id, true).await,
         ("POST", [id, "stop"]) => {
@@ -1035,7 +1144,7 @@ async fn session_json(shared: &Shared, id: &str, read: bool) -> (u16, Value) {
     };
     let thread = match thread {
         Some(thread) => Some(thread),
-        None if !read => None,
+        None if !read || shared.hold_threads.load(Ordering::SeqCst) => None,
         None => {
             let n = shared.next.fetch_add(1, Ordering::SeqCst);
             let thread = format!("t_{n:040x}");

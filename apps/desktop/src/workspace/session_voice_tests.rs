@@ -11,7 +11,7 @@ use core::prelude::v1::test;
 use nexus_workbench::event::{VoiceCall, WbEvent};
 use std::sync::Arc;
 
-const SESSION: &str = "voice-card";
+pub(super) const SESSION: &str = "voice-card";
 
 fn summary() -> VoiceSummary {
     VoiceSummary {
@@ -65,6 +65,31 @@ fn the_card_is_built_from_the_typed_event_as_it_was_sent() {
         })
         .collect();
     assert_eq!(voice, [&summary()]);
+}
+
+#[test]
+fn voice_names_the_waiting_question_without_reading_its_input() {
+    let user = WbEvent::User {
+        text: "Choose the next step".into(),
+        images: Vec::new(),
+        from: None,
+        inbox_ids: vec![],
+    };
+    let question = WbEvent::Approval {
+        request_id: "question".into(),
+        tool_use_id: None,
+        tool: "AskUserQuestion".into(),
+        input: serde_json::json!({"questions":[{"question":"Which step?"}]}),
+        description: None,
+        suggestions: Vec::new(),
+        parent: None,
+        feature: None,
+    };
+    let transcript = Transcript::of(vec![(1, 1, user), (2, 2, question)]);
+    let answer = crate::voice::relay::Relay::new(1, 0)
+        .follow(&transcript.blocks, None)
+        .expect("a reply to the spoken turn");
+    assert_eq!(answer.waiting.as_deref(), Some("The agent needs you in the session."));
 }
 
 #[gpui_kit::test]
@@ -196,8 +221,8 @@ fn a_spoken_turn_is_followed_unless_the_composer_refused_it() {
         "held for a limit: it goes once lifted"
     );
     assert_eq!(
-        sent(&session, 7, false, true, Some("The session is still starting.")),
-        Sent::Refused("The session is still starting.".into())
+        sent(&session, 7, false, true, Some("Sign out to continue on this provider")),
+        Sent::Refused("Sign out to continue on this provider".into())
     );
     assert_eq!(sent(&Place::New, i64::MIN, true, false, None), Sent::Moved);
     assert_eq!(
@@ -227,7 +252,7 @@ fn a_spoken_turn_is_followed_unless_the_composer_refused_it() {
 }
 
 /// Fake ears and voice: the tests type the turns (`VoicePane::type_words`).
-struct Quiet;
+pub(super) struct Quiet;
 
 impl crate::voice::pane::Senses for Quiet {
     fn hear(&self) -> crate::voice::Hearing {
@@ -251,9 +276,9 @@ impl crate::voice::speaker::Speaker for Quiet {
     }
 }
 
-type Calls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>;
+pub(super) type Calls = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>;
 
-fn recording(calls: &Calls) -> crate::workspace::runs::Runs {
+pub(super) fn recording(calls: &Calls) -> crate::workspace::runs::Runs {
     let sent = calls.clone();
     crate::workspace::runs::Runs::deferred(
         "test-machine",
@@ -266,7 +291,7 @@ fn recording(calls: &Calls) -> crate::workspace::runs::Runs {
     )
 }
 
-fn open_call(workspace: &Entity<Workspace>, cx: &mut gpui_kit::VisualTestContext) -> Entity<VoicePane> {
+pub(super) fn open_call(workspace: &Entity<Workspace>, cx: &mut gpui_kit::VisualTestContext) -> Entity<VoicePane> {
     workspace.update_in(cx, |workspace, window, cx| {
         start_with(workspace, Rc::new(Quiet), Box::new(Quiet), window, cx);
         workspace.code_state.voice.call.as_ref().expect("a call").pane.clone()
@@ -323,7 +348,7 @@ fn a_spoken_turn_reaches_a_session_at_rest_as_typed(cx: &mut TestAppContext) {
     let pane = open_call(&workspace, cx);
     pane.update(cx, |pane, cx| pane.type_words("Run the tests again", cx));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let sent = loop {
+    let mut sent = loop {
         cx.run_until_parked();
         if let Some((_, args)) = calls.lock().unwrap().iter().find(|(name, _)| *name == "wb_send") {
             break args.clone();
@@ -335,6 +360,14 @@ fn a_spoken_turn_reaches_a_session_at_rest_as_typed(cx: &mut TestAppContext) {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
+    // Like a typed send, it carries an id of its own, so a send made again reaches the agent once.
+    let id = sent.as_object_mut().and_then(|sent| sent.remove("messageId"));
+    assert!(
+        id.as_ref()
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| id.starts_with("m_")),
+        "the send has an id: {id:?}"
+    );
     assert_eq!(
         sent,
         serde_json::json!({ "threadId": SESSION, "text": "Run the tests again", "images": [], "files": [], "queued": true }),
@@ -413,9 +446,10 @@ fn a_new_sessions_call_moves_into_the_session_its_first_turn_starts(cx: &mut Tes
             workspace.code_state.voice.call.as_ref().unwrap().place,
             Place::Session("made".into())
         );
-        // Another view ends it.
+        // Another view does not end it: the call goes on away from its session.
         workspace.set_view(View::Chat, cx);
-        assert!(workspace.code_state.voice.call.is_none());
+        assert_eq!(workspace.code_state.voice.away_session(), Some("made"));
+        assert!(!pane.read(cx).ended());
     });
 }
 
